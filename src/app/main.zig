@@ -497,22 +497,21 @@ pub const App = struct {
     fn take(app: *App, result: Renderer.Result) std.mem.Allocator.Error!void {
         switch (result) {
             .opened => |opened| {
-                if (opened.moved) app.file_move_pending = false;
-                if (!std.mem.eql(u8, app.path, opened.path)) {
-                    const name = std.fs.path.basename(opened.path);
-                    if (app.state.document.generation == 0) {
-                        app.state.file_name = name;
-                    } else {
-                        app.state = .init(name, app.state.size, app.state.dark, 1);
-                    }
-                    app.path = opened.path;
-                }
-                app.file_stamp = if (opened.stat) |stat| .fromStat(stat) else null;
-                _ = app.state.update(.{ .document = .{
+                const doc: viewer.Document = .{
                     .generation = opened.generation,
                     .page_sizes = opened.page_sizes,
                     .page_offsets = opened.page_offsets,
-                } });
+                };
+                const name = std.fs.path.basename(opened.path);
+                if (opened.moved) {
+                    app.file_move_pending = false;
+                    app.state.switchFile(name, doc);
+                } else {
+                    app.state.file_name = name;
+                    _ = app.state.update(.{ .document = doc });
+                }
+                app.path = opened.path;
+                app.file_stamp = if (opened.stat) |stat| .fromStat(stat) else null;
                 app.gpa.free(app.page_sizes);
                 app.gpa.free(app.page_offsets);
                 app.page_sizes = opened.page_sizes;
@@ -888,7 +887,10 @@ test "directory browsing skips unusable entries and keeps file and page motions 
 
     const pages = @embedFile("../document/testdata/two-pages.pnm");
     try tmp.dir.writeFile(io, .{ .sub_path = "scan2", .data = pages });
-    try tmp.dir.writeFile(io, .{ .sub_path = "scan10.pnm", .data = pages });
+    // At high zoom the wider second page pushes the first past the leftmost viewport.
+    const mixed_widths = "P6\n1 1\n255\n" ++ "\xff\x00\x00" ++
+        "P6\n4 1\n255\n" ++ "\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00";
+    try tmp.dir.writeFile(io, .{ .sub_path = "scan10.pnm", .data = mixed_widths });
     {
         app.init(io, gpa, options, size, null);
         defer app.deinit();
@@ -897,14 +899,25 @@ test "directory browsing skips unusable entries and keeps file and page motions 
         try std.testing.expectEqualStrings("scan2", app.frame.status().left);
         try std.testing.expectEqual(1, app.state.anchor.page);
         const first_path = app.path;
-        try std.testing.expect(!app.input("i+L"));
+        try std.testing.expect(!app.input("i7+"));
+        const zoom = app.state.zoom;
+        try std.testing.expect(zoom > 1);
+        try std.testing.expect(!app.input("L"));
         try app.settle(&emulator.output);
         try std.testing.expectEqualStrings("scan10.pnm", app.frame.status().left);
         try std.testing.expectEqual(0, app.state.anchor.page);
-        try std.testing.expectEqual(1, app.state.zoom);
+        try std.testing.expectEqual(zoom, app.state.zoom);
         try std.testing.expect(app.state.dark);
+        try std.testing.expect(app.frame.slices().len > 0);
+        try std.testing.expectEqual(0, app.frame.slices()[0].tile.page);
 
-        try std.testing.expect(!app.input("HLlL"));
+        try std.testing.expect(!app.input("H"));
+        try app.settle(&emulator.output);
+        try std.testing.expectEqualStrings("scan2", app.frame.status().left);
+        try std.testing.expectEqual(0, app.state.anchor.page);
+        try std.testing.expectEqual(zoom, app.state.zoom);
+
+        try std.testing.expect(!app.input("LlL"));
         try app.settle(&emulator.output);
         try std.testing.expectEqualStrings("No next file", app.frame.status().left);
         try std.testing.expectEqual(1, app.state.anchor.page);

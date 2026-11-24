@@ -188,6 +188,15 @@ pub const State = struct {
         return state;
     }
 
+    /// Starts a different file at its first page with the current view settings.
+    pub fn switchFile(state: *State, file_name: []const u8, doc: Document) void {
+        const zoom = state.zoom;
+        state.* = .init(file_name, state.size, state.dark, 1);
+        state.zoom = zoom;
+        _ = state.update(.{ .document = doc });
+        if (doc.page_sizes.len > 0) state.panToPage(0, .always);
+    }
+
     pub fn update(state: *State, event: Event) Effect {
         switch (event) {
             .key => |key| {
