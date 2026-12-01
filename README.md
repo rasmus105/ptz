@@ -51,7 +51,7 @@ subdirectories.
 | `+` / `-` / `=` | Zoom in / out / fit width |
 | `Left` / `Right` | Pan when zoomed in |
 | `f` | Show hints for visible links. Type a hint to follow it, `Backspace` to edit, `Tab` for more, or `Esc` to cancel |
-| `t` / `:toc` | Table of contents. Type to filter, use arrows or `Ctrl-n` / `Ctrl-p` to select, then `Enter` to jump or `Esc` to close |
+| `t` / `:toc` | Table of contents. Type to fuzzy-search, use arrows or `Ctrl-n` / `Ctrl-p` to select, then `Enter` to jump or `Esc` to close |
 | `/`, `n` / `N` | Search text, next / previous match. `Esc` or `:noh` hides highlights |
 | `Ctrl-o` / `Ctrl-i` (`Tab`) | Go back / forward through link, search and TOC jumps |
 | `i` | Toggle dark mode |

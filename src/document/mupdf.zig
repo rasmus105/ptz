@@ -11,7 +11,6 @@ const document = @import("main.zig");
 // Constants
 // ====================================================================================================
 
-const outline_entries_max = 8192;
 const heading_bytes_max = 4096;
 const outline_title_bytes_max = 4 * 1024 * 1024;
 
@@ -106,7 +105,7 @@ const OutlineCollector = struct {
             title = title[0..end];
             collector.title_clipped = true;
         }
-        if (collector.entries.items.len == outline_entries_max or title.len > outline_title_bytes_max - collector.title_bytes)
+        if (collector.entries.items.len == document.outline_entries_max or title.len > outline_title_bytes_max - collector.title_bytes)
             return 1;
         const index: u32 = @intCast(collector.entries.items.len);
         const depth = heading.depth;

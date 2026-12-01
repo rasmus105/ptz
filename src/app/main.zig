@@ -841,7 +841,7 @@ fn drawContents(output: *std.Io.Writer, contents: viewer.Contents, size: termina
     const outline = contents.outline;
     var title_buffer: [80]u8 = undefined;
     const heading = if (outline) |data| std.fmt.bufPrint(&title_buffer, "Contents  {d}/{d}{s}", .{
-        contents.count, data.entries.len, if (data.incomplete) "  (incomplete)" else "",
+        contents.matches.len, data.entries.len, if (data.incomplete) "  (incomplete)" else "",
     }) catch unreachable else "Loading contents...";
     try terminal.writeText(output, truncate(heading, size.cols, false));
     if (size.rows <= 2) return;
@@ -851,12 +851,11 @@ fn drawContents(output: *std.Io.Writer, contents: viewer.Contents, size: termina
     const filter = std.fmt.bufPrint(&filter_buffer, "Filter: {s}_", .{contents.filter}) catch unreachable;
     try terminal.writeText(output, truncate(filter, size.cols, true));
 
-    var rows = contents.iterator();
-    for (0..contents.first) |_| _ = rows.next();
     for (0..size.rows - 3) |row| {
         try terminal.moveCursor(output, @intCast(row + 2), 0);
         try output.writeAll("\x1b[2K");
-        const index = rows.next() orelse {
+        const ordinal = contents.first + row;
+        if (ordinal >= contents.matches.len) {
             if (row == 0 and outline != null) {
                 const message = if (outline.?.entries.len > 0) "No matching headings" else if (outline.?.incomplete)
                     "Could not read the table of contents"
@@ -865,9 +864,9 @@ fn drawContents(output: *std.Io.Writer, contents: viewer.Contents, size: termina
                 try terminal.writeText(output, truncate(message, size.cols, false));
             }
             continue;
-        };
-        const entry = outline.?.entries[index];
-        const selected = contents.selected == index;
+        }
+        const entry = outline.?.entries[contents.matches[ordinal].index];
+        const selected = contents.selected == ordinal;
         if (selected) try output.writeAll(terminal.style_reverse);
         var page_buffer: [24]u8 = undefined;
         const page = if (entry.destination) |destination|
@@ -1074,7 +1073,7 @@ test "the status line keeps the position visible and fits the width" {
     try std.testing.expectEqual(16, terminal.textWidth(text));
 }
 
-test "contents filter by ancestor and jump to a rotated PDF page" {
+test "contents fuzzy-filter by ancestor and jump to a rotated PDF page" {
     const gpa = std.testing.allocator;
     const size: terminal.Size = .{ .cols = 80, .rows = 25, .cell_width = 10, .cell_height = 20 };
     const emulator: *Emulator = try .create(std.testing.io, gpa, size);
@@ -1091,7 +1090,7 @@ test "contents filter by ancestor and jump to a rotated PDF page" {
     defer app.deinit();
     try app.settle(&emulator.output);
 
-    try std.testing.expect(!app.input("tINTRODUCTION analysis"));
+    try std.testing.expect(!app.input("tINTRDCTN anlyss"));
     try app.settle(&emulator.output);
     const text = try emulator.text(gpa);
     defer gpa.free(text);
@@ -1102,7 +1101,15 @@ test "contents filter by ancestor and jump to a rotated PDF page" {
     defer gpa.free(screen.pixels);
     try std.testing.expect(std.mem.allEqual(u8, screen.pixels, 0));
 
-    try std.testing.expect(!app.input("\r"));
+    // Keep an explicitly selected result through edits while it matches.
+    try std.testing.expect(!app.input("\x1b[B\x7f"));
+    try app.settle(&emulator.output);
+    const edited = try emulator.text(gpa);
+    defer gpa.free(edited);
+    try std.testing.expect(std.mem.find(u8, edited, ">   Analysis region") != null);
+
+    // The exact Unicode token excludes that result, so Enter jumps to the first match again.
+    try std.testing.expect(!app.input(" \xce\xb1\r"));
     try app.settle(&emulator.output);
     try std.testing.expectEqual(1, app.state.anchor.page);
     // The rotated crop puts the destination 40 pt down, with 10 pt of context above it.

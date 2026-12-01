@@ -22,6 +22,7 @@ const file_size_max = 1024 * 1024 * 1024;
 pub const page_size_min = 1;
 pub const page_size_max = 100_000;
 pub const outline_depth_max = 128;
+pub const outline_entries_max = 8192;
 
 // ====================================================================================================
 // Types

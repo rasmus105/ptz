@@ -157,10 +157,11 @@ pub const State = struct {
     command_len: u32,
     outline: ?document.Outline = null,
     outline_pending: bool = false,
-    contents_selected: ?u32 = null,
+    contents_matches: [document.outline_entries_max]Contents.Match = undefined,
     contents_ordinal: u32 = 0,
     contents_first: u32 = 0,
     contents_count: u32 = 0,
+    contents_moved: bool = false,
     message_buffer: [message_len_max]u8,
     message_len: u32,
     hints: links.Hints = .{},
@@ -267,7 +268,7 @@ pub const State = struct {
                 if (result.generation != state.document.generation) return .none;
                 state.outline = result.data;
                 state.outline_pending = false;
-                if (state.prompt == .contents) state.selectInitialHeading();
+                if (state.prompt == .contents) state.filterContents();
             },
             .links => |result| {
                 if (!state.expectsLinks(result.id)) return .none;
@@ -377,7 +378,8 @@ pub const State = struct {
             .open_contents => {
                 state.prompt = .contents;
                 state.command_len = 0;
-                state.selectInitialHeading();
+                state.contents_moved = false;
+                state.filterContents();
                 const cancel_search = state.search_request != null;
                 state.search_request = null;
                 if (state.outline == null and !state.outline_pending and state.document.generation != 0) {
@@ -634,21 +636,35 @@ pub const State = struct {
         return .{
             .outline = state.outline,
             .filter = state.command_buffer[0..state.command_len],
-            .selected = state.contents_selected,
+            .matches = state.contents_matches[0..state.contents_count],
+            .selected = state.contents_ordinal,
             .first = state.contents_first,
-            .count = state.contents_count,
         };
     }
 
-    fn selectInitialHeading(state: *State) void {
+    fn filterContents(state: *State) void {
+        const keep = if (state.contents_moved) state.contents_matches[state.contents_ordinal].index else null;
+        const entries = if (state.outline) |outline| outline.entries else &.{};
+        const query = std.mem.trim(u8, state.command_buffer[0..state.command_len], " \t");
+        state.contents_count = @intCast(Contents.rank(entries, query, &state.contents_matches));
+        if (keep) |selected| {
+            for (state.contents_matches[0..state.contents_count], 0..) |match, ordinal| {
+                if (match.index != selected) continue;
+                state.contents_ordinal = @intCast(ordinal);
+                state.revealContents();
+                return;
+            }
+        }
+        state.contents_moved = false;
         state.contents_first = 0;
-        state.contents_selected = null;
-        if (state.outline != null and state.document.page_sizes.len > 0) {
+        state.contents_ordinal = 0;
+        if (query.len == 0 and entries.len > 0 and state.document.page_sizes.len > 0) {
+            // Opening an unfiltered outline starts at the heading nearest the viewport.
             var nearest: ?struct { page: u32, y: f32 } = null;
             const page = state.document.page_sizes[state.anchor.page];
             const page_height: f32 = @floatFromInt(state.geometry.pageHeight(state.anchor.page));
             const top = state.anchor.y / page.height + @as(f32, @floatFromInt(state.size.cell_height)) / page_height;
-            for (state.outline.?.entries, 0..) |entry, index| {
+            for (entries, 0..) |entry, ordinal| {
                 const dest = entry.destination orelse continue;
                 const y = std.math.clamp(dest.y orelse 0, 0, 1);
                 if (dest.page > state.anchor.page or (dest.page == state.anchor.page and y > top)) continue;
@@ -656,24 +672,9 @@ pub const State = struct {
                     if (dest.page < prev.page or (dest.page == prev.page and y < prev.y)) continue;
                 }
                 nearest = .{ .page = dest.page, .y = y };
-                state.contents_selected = @intCast(index);
+                state.contents_ordinal = @intCast(ordinal);
             }
         }
-        state.filterContents();
-    }
-
-    fn filterContents(state: *State) void {
-        var iter = state.contents().iterator();
-        var first_match: ?u32 = null;
-        var ordinal: ?u32 = null;
-        var count: u32 = 0;
-        while (iter.next()) |index| : (count += 1) {
-            if (first_match == null) first_match = index;
-            if (state.contents_selected == index) ordinal = count;
-        }
-        if (ordinal == null) state.contents_selected = first_match;
-        state.contents_ordinal = ordinal orelse 0;
-        state.contents_count = count;
         state.revealContents();
     }
 
@@ -687,10 +688,8 @@ pub const State = struct {
         if (state.contents_count == 0) return;
         const target: u32 = @intCast(std.math.clamp(@as(i64, state.contents_ordinal) + delta, 0, state.contents_count - 1));
         if (state.contents_ordinal == target) return;
-        var iter = state.contents().iterator();
-        for (0..target) |_| _ = iter.next();
-        state.contents_selected = iter.next();
         state.contents_ordinal = target;
+        state.contents_moved = true;
         state.revealContents();
     }
 
@@ -737,7 +736,8 @@ pub const State = struct {
             .enter => {
                 if (editing_contents) {
                     if (state.size.rows <= 3) return .none;
-                    const index = state.contents_selected orelse return .none;
+                    if (state.contents_count == 0) return .none;
+                    const index = state.contents_matches[state.contents_ordinal].index;
                     const destination = state.outline.?.entries[index].destination orelse
                         return state.update(.{ .message = "Heading has no supported destination" });
                     state.prompt = .none;
