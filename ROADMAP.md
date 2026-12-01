@@ -16,7 +16,6 @@
 
 - [x] Search (`/`, `n/N`)
 - [x] Non-interactive mode
-- [x] Searchable TOC (`t`)
 - [x] Jumps (`Ctrl+o/i`)
 
 ## v0.3.0 - Extended support
@@ -34,8 +33,14 @@
 - [x] Restore jump history (`Ctrl-o` / `Ctrl-i`) and fix `Ctrl-i` in terminals that send CSI-u
 - [x] Add shell completions for Bash, Zsh, and Fish
 
+## v0.5.0
+
+- [x] Browse sibling files (`H` / `L`) and open from a directory
+
 ## vX.Y.Z
 
+- [x] Keep zoom when switching files
+- [x] Searchable TOC (`t` / `:toc`)
 - [ ] Text selection/copying??
 - [ ] Remember last position? (local state)
 - [ ] Tmux support

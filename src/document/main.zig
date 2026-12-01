@@ -21,6 +21,7 @@ const file_size_max = 1024 * 1024 * 1024;
 /// huge or NaN sizes. 100000 pt is about 35 m.
 pub const page_size_min = 1;
 pub const page_size_max = 100_000;
+pub const outline_depth_max = 128;
 
 // ====================================================================================================
 // Types
@@ -86,6 +87,19 @@ pub const Destination = struct {
     /// Fractions of the page, measured from top left. Either axis can be omitted.
     x: ?f32,
     y: ?f32,
+};
+
+/// A preorder snapshot of headings, independent of the engine's document.
+pub const Outline = struct {
+    entries: []const Entry = &.{},
+    incomplete: bool = false,
+
+    pub const Entry = struct {
+        title: []const u8,
+        parent: ?u32,
+        depth: u8,
+        destination: ?Destination,
+    };
 };
 
 pub const Link = struct {
@@ -181,6 +195,11 @@ pub const Document = struct {
         try doc.backend.appendLinks(page, region, gpa, links, limit);
     }
 
+    /// Copies headings into the caller's arena, keeping any usable prefix on failure.
+    pub fn outline(doc: *const Document, arena: *std.heap.ArenaAllocator) Outline {
+        return doc.backend.outline(arena.allocator());
+    }
+
     /// Fills the buffer in reading order, retaining only complete occurrences.
     pub fn searchPage(doc: *const Document, page: u32, query: [:0]const u8, parts: []MatchPart) Error!PageMatches {
         return doc.backend.searchPage(page, query, parts);
@@ -198,6 +217,19 @@ pub const Document = struct {
 // ====================================================================================================
 // Tests
 // ====================================================================================================
+
+test "EPUB outline destinations reach distinct chapters in document page order" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.open(std.testing.io, gpa, "src/document/testdata/chapters.epub");
+    defer doc.close();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const outline = doc.outline(&arena);
+    try std.testing.expect(!outline.incomplete);
+    try std.testing.expectEqual(3, outline.entries.len);
+    try std.testing.expectEqualStrings("Blue", outline.entries[2].title);
+    try std.testing.expectEqual(2, outline.entries[2].destination.?.page);
+}
 
 fn testBitmap(gpa: std.mem.Allocator, width: u32, height: u32) !Bitmap {
     return .{ .width = width, .height = height, .pixels = try gpa.alloc(u8, @as(usize, width) * height * 4) };

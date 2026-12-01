@@ -33,8 +33,16 @@ typedef struct {
     bool first;
 } ptz_match_part;
 
+typedef struct {
+    const char *title;
+    uint32_t depth;
+    int32_t page;
+    float x, y;
+} ptz_heading;
+
 /* Strings are borrowed during the callback. A nonzero return stops the walk. */
 typedef int (*ptz_link_callback)(void *user, const ptz_link *link);
+typedef int (*ptz_heading_callback)(void *user, const ptz_heading *heading);
 
 /* The caller retains bytes until close. All calls must be serialized. */
 ptz_status ptz_mupdf_open(const unsigned char *bytes, size_t length, size_t budget, int replacement,
@@ -43,6 +51,8 @@ void ptz_mupdf_close(ptz_document *doc);
 ptz_status ptz_mupdf_page_size(ptz_document *doc, uint32_t page, float *width, float *height);
 ptz_status ptz_mupdf_links(ptz_document *doc, uint32_t page, const ptz_rect *region,
                            ptz_link_callback callback, void *user);
+ptz_status ptz_mupdf_outline(ptz_document *doc, uint32_t depth_limit,
+                             ptz_heading_callback callback, void *user, bool *incomplete);
 ptz_status ptz_mupdf_search(ptz_document *doc, uint32_t page, const char *query,
                             ptz_match_part *parts, size_t capacity, size_t *count, bool *truncated);
 ptz_status ptz_mupdf_render(ptz_document *doc, uint32_t page, uint32_t page_width,

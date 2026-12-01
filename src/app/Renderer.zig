@@ -41,6 +41,7 @@ pub const Result = union(enum) {
     },
     open_failed: OpenError,
     browse_failed: []const u8,
+    outline: struct { generation: u32, data: document.Outline, arena: std.heap.ArenaAllocator },
     links: struct { view: viewer.LinkResult, arena: std.heap.ArenaAllocator },
     search: struct { page: ?search.Page = null, navigation: ?search.Navigation = null },
     tile: struct { tile: Tile, encoded: graphics.Encoded },
@@ -53,6 +54,7 @@ pub const Result = union(enum) {
                 gpa.free(opened.page_offsets);
             },
             .tile => |tile| tile.encoded.deinit(gpa),
+            .outline => |outline| outline.arena.deinit(),
             .links => |links| links.arena.deinit(),
             .search => |found| if (found.page) |page| gpa.free(page.parts),
             .open_failed, .browse_failed, .render_failed => {},
@@ -80,6 +82,7 @@ reload_path: ?[]const u8 = null,
 file_move: ?i32 = null,
 /// A reload or lookup is running without the mutex held.
 loading: bool,
+outline_request: ?u32 = null,
 link_request: ?viewer.LinkRequest,
 search_scan: ?Search.Scan = null,
 search_viewport: ?search.Viewport = null,
@@ -195,6 +198,15 @@ pub fn moveFiles(renderer: *Renderer, count: i32) void {
     renderer.condition.signal(renderer.io);
 }
 
+pub fn findOutline(renderer: *Renderer, generation: u32) void {
+    renderer.mutex.lockUncancelable(renderer.io);
+    defer renderer.mutex.unlock(renderer.io);
+    renderer.outline_request = generation;
+    renderer.search_scan = null;
+    renderer.search_viewport = null;
+    renderer.condition.signal(renderer.io);
+}
+
 pub fn findLinks(renderer: *Renderer, request: viewer.LinkRequest) void {
     renderer.mutex.lockUncancelable(renderer.io);
     defer renderer.mutex.unlock(renderer.io);
@@ -258,7 +270,7 @@ pub fn want(renderer: *Renderer, tiles: []const Tile, visible_len: usize) void {
         for (renderer.results.items) |result| switch (result) {
             .tile => |done| if (std.meta.eql(done.tile, tile)) continue :next,
             .render_failed => |failed| if (std.meta.eql(failed, tile)) continue :next,
-            .opened, .open_failed, .browse_failed, .links, .search => {},
+            .opened, .open_failed, .browse_failed, .outline, .links, .search => {},
         };
         renderer.wanted[renderer.wanted_len] = tile;
         renderer.wanted_len += 1;
@@ -285,7 +297,7 @@ pub fn idle(renderer: *Renderer) bool {
     renderer.mutex.lockUncancelable(renderer.io);
     defer renderer.mutex.unlock(renderer.io);
     return !renderer.reload_requested and renderer.file_move == null and !renderer.loading and
-        renderer.link_request == null and renderer.wanted_len == 0 and
+        renderer.outline_request == null and renderer.link_request == null and renderer.wanted_len == 0 and
         renderer.search_scan == null and renderer.search_viewport == null and
         renderer.rendering == null and renderer.results.items.len == 0;
 }
@@ -306,9 +318,12 @@ pub fn step(renderer: *Renderer) bool {
     const file_move = if (reload_requested) null else renderer.file_move;
     if (file_move != null) renderer.file_move = null;
     const opening = reload_requested or file_move != null;
-    const link_request = if (opening) null else renderer.link_request;
+    const outline_request = if (opening) null else renderer.outline_request;
+    if (outline_request != null) renderer.outline_request = null;
+    const looking_up = opening or outline_request != null;
+    const link_request = if (looking_up) null else renderer.link_request;
     if (link_request != null) renderer.link_request = null;
-    const can_search = !opening and link_request == null and renderer.wanted_visible_len == 0;
+    const can_search = !looking_up and link_request == null and renderer.wanted_visible_len == 0;
     var scan = if (can_search) renderer.search_scan else null;
     var query: ?search.Query = null;
     var page: u32 = 0;
@@ -325,7 +340,7 @@ pub fn step(renderer: *Renderer) bool {
         }
     }
     if (query) |current| renderer.searching_page = .{ .id = current.id, .page = page };
-    renderer.loading = opening or link_request != null or query != null;
+    renderer.loading = looking_up or link_request != null or query != null;
     if (!renderer.loading and renderer.wanted_len > 0) {
         renderer.rendering = renderer.wanted[0];
         std.mem.copyForwards(Tile, renderer.wanted[0 .. renderer.wanted_len - 1], renderer.wanted[1..renderer.wanted_len]);
@@ -339,6 +354,12 @@ pub fn step(renderer: *Renderer) bool {
         renderer.load()
     else if (file_move) |count|
         if (renderer.doc != null) renderer.browse(count) else .{ .browse_failed = "No document to switch from" }
+    else if (outline_request) |generation|
+        if (generation == renderer.generation and renderer.doc != null) blk: {
+            var arena: std.heap.ArenaAllocator = .init(renderer.gpa);
+            const data = renderer.doc.?.outline(&arena);
+            break :blk .{ .outline = .{ .generation = generation, .data = data, .arena = arena } };
+        } else null
     else if (link_request) |request|
         renderer.readLinks(request)
     else if (query) |current|
@@ -376,7 +397,8 @@ pub fn step(renderer: *Renderer) bool {
 fn run(renderer: *Renderer) void {
     while (true) {
         renderer.mutex.lockUncancelable(renderer.io);
-        while (!renderer.stopping and !renderer.reload_requested and renderer.file_move == null and renderer.link_request == null and renderer.wanted_len == 0 and
+        while (!renderer.stopping and !renderer.reload_requested and renderer.file_move == null and renderer.outline_request == null and
+            renderer.link_request == null and renderer.wanted_len == 0 and
             renderer.search_scan == null and renderer.search_viewport == null)
         {
             renderer.condition.waitUncancelable(renderer.io, &renderer.mutex);

@@ -78,6 +78,8 @@ pub const App = struct {
     /// The loaded document's page sizes and offsets, which `state` points to.
     page_sizes: []document.Size,
     page_offsets: []f64,
+    /// Owns the outline borrowed by the viewer for this document generation.
+    outline_arena: ?std.heap.ArenaAllocator = null,
     /// Owns the link strings borrowed by the viewer while hints are active.
     link_arena: ?std.heap.ArenaAllocator = null,
     search_pages: [search.pages_max]?search.Page = @splat(null),
@@ -108,6 +110,7 @@ pub const App = struct {
     /// Whether text drawn at an earlier window size must be erased.
     resized: bool,
     drew_overlay: bool = false,
+    drew_contents: bool = false,
     preview_drawn: bool = false,
     /// Set when the document can't be loaded and there is nothing to show.
     open_error: ?Renderer.OpenError,
@@ -151,6 +154,7 @@ pub const App = struct {
         app.cache.deinit(app.gpa);
         app.gpa.free(app.page_sizes);
         app.gpa.free(app.page_offsets);
+        if (app.outline_arena) |arena| arena.deinit();
         if (app.link_arena) |arena| arena.deinit();
         app.clearSearchPages();
         if (app.url_to_open) |url| app.gpa.free(url);
@@ -293,13 +297,16 @@ pub const App = struct {
         const visible_missing = app.cache.findMissing(visible, &missing).len;
         const speculative_missing = app.cache.findMissing(frame.wanted()[visible.len..], missing[visible_missing..]).len;
         app.renderer.want(missing[0 .. visible_missing + speculative_missing], visible_missing);
-        try app.cache.reserve(output, if (app.state.search_visible) Highlights.budget_bytes else 0);
+        const show_search = app.state.search_visible and frame.contents == null;
+        try app.cache.reserve(output, if (show_search) Highlights.budget_bytes else 0);
         app.dirty = try app.cache.upload(app.gpa, output, visible, upload_bytes_per_frame);
 
         try output.writeAll(terminal.sync_begin);
-        const force_repaint = app.resized or app.drew_overlay;
+        const showing_contents = frame.contents != null;
+        const force_repaint = app.resized or app.drew_overlay or app.drew_contents != showing_contents;
         if (force_repaint) try output.writeAll(terminal.clear_text);
         app.resized = false;
+        app.drew_contents = showing_contents;
         app.drew_overlay = frame.labels.len > 0 or frame.preview != null;
         if (!app.drew_overlay) {
             if (app.link_arena) |arena| arena.deinit();
@@ -310,7 +317,7 @@ pub const App = struct {
         var images: [viewer.tiles_max]graphics.ImageId = undefined;
         const shown = images[0..visible.len];
         for (shown, visible) |*id, tile| id.* = app.cache.shown(tile) orelse 0;
-        const scene: ?SearchFrame = if (app.state.search_visible and !app.drew_overlay) .{
+        const scene: ?SearchFrame = if (show_search and !app.drew_overlay) .{
             .generation = app.state.document.generation,
             .query = app.state.search_query.?.id,
             .anchor = app.state.anchor,
@@ -318,8 +325,9 @@ pub const App = struct {
             .zoom = app.state.zoom,
             .dark = app.state.dark,
         } else null;
-        const reuse_scene = !force_repaint and scene != null and std.meta.eql(scene, app.search_frame) and
-            std.mem.eql(graphics.ImageId, shown, app.painted_images[0..app.painted_images_len]);
+        const reuse_scene = !force_repaint and (showing_contents or
+            (scene != null and std.meta.eql(scene, app.search_frame) and
+                std.mem.eql(graphics.ImageId, shown, app.painted_images[0..app.painted_images_len])));
         if (!reuse_scene) {
             try graphics.clearPlacements(output);
             for (frame.slices(), shown) |slice, image| {
@@ -334,7 +342,7 @@ pub const App = struct {
                     .behind_text = app.drew_overlay,
                 });
             }
-            if (app.state.search_visible) {
+            if (show_search) {
                 try app.drawSearch(output);
             } else {
                 app.highlights.clear(output);
@@ -347,6 +355,7 @@ pub const App = struct {
         }
         app.search_frame = scene;
         if (app.drew_overlay) try drawOverlay(output, frame, size);
+        if (frame.contents) |contents| try drawContents(output, contents, size);
         try drawStatus(output, frame.status(), size);
         try output.writeAll(terminal.sync_end);
         try app.cache.evict(app.gpa, output);
@@ -391,6 +400,7 @@ pub const App = struct {
                 app.file_move_pending = true;
                 app.renderer.moveFiles(count);
             },
+            .find_outline => app.renderer.findOutline(app.state.document.generation),
             .find_links => {
                 app.search_frame = null;
                 app.renderer.cancelText();
@@ -508,7 +518,8 @@ pub const App = struct {
                     app.state.switchFile(name, doc);
                 } else {
                     app.state.file_name = name;
-                    _ = app.state.update(.{ .document = doc });
+                    const effect = app.state.update(.{ .document = doc });
+                    _ = app.apply(effect);
                 }
                 app.path = opened.path;
                 app.file_stamp = if (opened.stat) |stat| .fromStat(stat) else null;
@@ -516,6 +527,8 @@ pub const App = struct {
                 app.gpa.free(app.page_offsets);
                 app.page_sizes = opened.page_sizes;
                 app.page_offsets = opened.page_offsets;
+                if (app.outline_arena) |arena| arena.deinit();
+                app.outline_arena = null;
                 if (app.link_arena) |arena| arena.deinit();
                 app.link_arena = null;
                 app.clearSearchPages();
@@ -533,6 +546,15 @@ pub const App = struct {
             .tile => |tile| {
                 try app.cache.put(app.gpa, tile.tile, tile.encoded);
                 if (!app.cache.needsFrame(tile.tile)) return;
+            },
+            .outline => |outline| {
+                if (outline.generation != app.state.document.generation) {
+                    outline.arena.deinit();
+                    return;
+                }
+                _ = app.state.update(.{ .outline = .{ .generation = outline.generation, .data = outline.data } });
+                if (app.outline_arena) |arena| arena.deinit();
+                app.outline_arena = outline.arena;
             },
             .links => |links| {
                 if (!app.state.expectsLinks(links.view.id)) {
@@ -812,6 +834,71 @@ fn drawOverlay(output: *std.Io.Writer, frame: *const viewer.Frame, size: termina
     try output.writeAll(terminal.style_reset);
 }
 
+fn drawContents(output: *std.Io.Writer, contents: viewer.Contents, size: terminal.Size) std.Io.Writer.Error!void {
+    if (size.rows <= 1) return;
+    try terminal.moveCursor(output, 0, 0);
+    try output.writeAll("\x1b[2K");
+    const outline = contents.outline;
+    var title_buffer: [80]u8 = undefined;
+    const heading = if (outline) |data| std.fmt.bufPrint(&title_buffer, "Contents  {d}/{d}{s}", .{
+        contents.count, data.entries.len, if (data.incomplete) "  (incomplete)" else "",
+    }) catch unreachable else "Loading contents...";
+    try terminal.writeText(output, truncate(heading, size.cols, false));
+    if (size.rows <= 2) return;
+    try terminal.moveCursor(output, 1, 0);
+    try output.writeAll("\x1b[2K");
+    var filter_buffer: [search.query_max + 9]u8 = undefined;
+    const filter = std.fmt.bufPrint(&filter_buffer, "Filter: {s}_", .{contents.filter}) catch unreachable;
+    try terminal.writeText(output, truncate(filter, size.cols, true));
+
+    var rows = contents.iterator();
+    for (0..contents.first) |_| _ = rows.next();
+    for (0..size.rows - 3) |row| {
+        try terminal.moveCursor(output, @intCast(row + 2), 0);
+        try output.writeAll("\x1b[2K");
+        const index = rows.next() orelse {
+            if (row == 0 and outline != null) {
+                const message = if (outline.?.entries.len > 0) "No matching headings" else if (outline.?.incomplete)
+                    "Could not read the table of contents"
+                else
+                    "No table of contents";
+                try terminal.writeText(output, truncate(message, size.cols, false));
+            }
+            continue;
+        };
+        const entry = outline.?.entries[index];
+        const selected = contents.selected == index;
+        if (selected) try output.writeAll(terminal.style_reverse);
+        var page_buffer: [24]u8 = undefined;
+        const page = if (entry.destination) |destination|
+            std.fmt.bufPrint(&page_buffer, " {d}", .{destination.page + 1}) catch unreachable
+        else
+            " -";
+        const page_cols = @min(size.cols, page.len);
+        const title_cols = size.cols - page_cols;
+        const marker = truncate(if (selected) "> " else "  ", title_cols, false);
+        try output.writeAll(marker);
+        const indent = @min(@as(usize, entry.depth) * 2, (title_cols - marker.len) / 3);
+        try output.splatByteAll(' ', indent);
+        var used = marker.len + indent;
+        const title = truncate(if (entry.title.len == 0) "Untitled" else entry.title, title_cols - used, false);
+        try terminal.writeText(output, title);
+        used += terminal.textWidth(title);
+        if (entry.parent) |parent| {
+            if (contents.filter.len > 0 and used + 4 < title_cols) {
+                try output.writeAll(" / ");
+                used += 3;
+                const context = truncate(outline.?.entries[parent].title, title_cols - used, false);
+                try terminal.writeText(output, context);
+                used += terminal.textWidth(context);
+            }
+        }
+        try output.splatByteAll(' ', title_cols - used);
+        try output.writeAll(page[page.len - page_cols ..]);
+        if (selected) try output.writeAll(terminal.style_reset);
+    }
+}
+
 /// The status line in reverse video across the last row.
 fn drawStatus(output: *std.Io.Writer, status: viewer.Status, size: terminal.Size) std.Io.Writer.Error!void {
     const gap = "  ";
@@ -832,16 +919,22 @@ fn drawStatus(output: *std.Io.Writer, status: viewer.Status, size: terminal.Size
 /// The longest prefix (or suffix, with `keep_end`) of `text` at most `cols`
 /// cells wide.
 fn truncate(text: []const u8, cols: usize, keep_end: bool) []const u8 {
-    if (terminal.textWidth(text) <= cols) return text;
     if (keep_end) {
         var start: usize = 0;
-        while (terminal.textWidth(text[start..]) > cols) start += terminal.charLen(text[start..]);
+        var width = terminal.textWidth(text);
+        while (width > cols) {
+            const len = terminal.charLen(text[start..]);
+            width -= terminal.textWidth(text[start..][0..len]);
+            start += len;
+        }
         return text[start..];
     }
+    var width: usize = 0;
     var end: usize = 0;
     while (end < text.len) {
         const next = end + terminal.charLen(text[end..]);
-        if (terminal.textWidth(text[0..next]) > cols) break;
+        width += terminal.textWidth(text[end..next]);
+        if (width > cols) break;
         end = next;
     }
     return text[0..end];
@@ -979,6 +1072,60 @@ test "the status line keeps the position visible and fits the width" {
     const line = output.written()[std.mem.indexOf(u8, output.written(), terminal.style_reverse).? + terminal.style_reverse.len ..];
     const text = line[0..std.mem.indexOf(u8, line, terminal.style_reset).?];
     try std.testing.expectEqual(16, terminal.textWidth(text));
+}
+
+test "contents filter by ancestor and jump to a rotated PDF page" {
+    const gpa = std.testing.allocator;
+    const size: terminal.Size = .{ .cols = 80, .rows = 25, .cell_width = 10, .cell_height = 20 };
+    const emulator: *Emulator = try .create(std.testing.io, gpa, size);
+    defer emulator.destroy();
+    const app = try gpa.create(App);
+    defer gpa.destroy(app);
+    app.init(std.testing.io, gpa, .{
+        .path = "src/document/testdata/outline.pdf",
+        .page = 1,
+        .dark = false,
+        .watch = false,
+        .medium = .direct,
+    }, size, null);
+    defer app.deinit();
+    try app.settle(&emulator.output);
+
+    try std.testing.expect(!app.input("tINTRODUCTION analysis"));
+    try app.settle(&emulator.output);
+    const text = try emulator.text(gpa);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Contents  2/9") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Analysis: \xce\xb1\xf0\x9f\x93\x96 / Introduction") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Analysis region / Introduction") != null);
+    const screen = try emulator.screenshot(gpa);
+    defer gpa.free(screen.pixels);
+    try std.testing.expect(std.mem.allEqual(u8, screen.pixels, 0));
+
+    try std.testing.expect(!app.input("\r"));
+    try app.settle(&emulator.output);
+    try std.testing.expectEqual(1, app.state.anchor.page);
+    // The rotated crop puts the destination 40 pt down, with 10 pt of context above it.
+    try std.testing.expectApproxEqAbs(30, app.state.anchor.y, 0.01);
+    const jumped = try emulator.text(gpa);
+    defer gpa.free(jumped);
+    try std.testing.expect(std.mem.find(u8, jumped, "Analysis") == null);
+    try std.testing.expect(!app.input("\x0f"));
+    try std.testing.expectEqual(viewer.Anchor{ .page = 0, .y = 0 }, app.state.anchor);
+
+    try std.testing.expect(!app.input(":toc\rexternal\r"));
+    try app.settle(&emulator.output);
+    try std.testing.expectEqualStrings("Heading has no supported destination", app.frame.status().left);
+    try std.testing.expect(app.url_to_open == null);
+
+    app.renderer.reload();
+    try app.settle(&emulator.output);
+    try std.testing.expect(app.frame.contents == null);
+    try std.testing.expect(!app.input("tGROUPING leaf"));
+    try app.settle(&emulator.output);
+    const reloaded = try emulator.text(gpa);
+    defer gpa.free(reloaded);
+    try std.testing.expect(std.mem.find(u8, reloaded, "Leaf / Grouping heading") != null);
 }
 
 test "link hints follow a clipped viewport, preserve their codes, and leave no stale text" {

@@ -17,6 +17,7 @@ const document = @import("../document/main.zig");
 const terminal = @import("../terminal/main.zig");
 
 // local
+pub const Contents = @import("Contents.zig");
 const keymap = @import("keymap.zig");
 const links = @import("links.zig");
 pub const search = @import("search.zig");
@@ -74,6 +75,8 @@ pub const Event = union(enum) {
     /// A document was (re)loaded. Its slices must stay valid until the next
     /// `document` event. The position is kept, clamped to the document.
     document: Document,
+    /// The shell owns the outline through the current document generation.
+    outline: struct { generation: u32, data: document.Outline },
     links: LinkResult,
     search_result: search.Navigation,
     /// Something to tell the user, e.g. that a reload failed.
@@ -86,6 +89,7 @@ pub const Effect = union(enum) {
     quit,
     reload,
     move_files: i32,
+    find_outline,
     find_links,
     cancel_links,
     find_text,
@@ -113,14 +117,15 @@ pub const Frame = struct {
     labels: []const links.Label,
     hint_prefix: []const u8,
     preview: ?document.Link.Web,
+    contents: ?Contents,
 
     pub fn slices(frame: *const Frame) []const Slice {
-        return frame.tiles.slices();
+        return if (frame.contents == null) frame.tiles.slices() else &.{};
     }
 
     /// Visible tiles first, followed by any tiles ahead in the scroll direction.
     pub fn wanted(frame: *const Frame) []const Tile {
-        return frame.tiles.wanted();
+        return if (frame.contents == null) frame.tiles.wanted() else &.{};
     }
 
     pub fn status(frame: *const Frame) Status {
@@ -147,9 +152,15 @@ pub const State = struct {
     zoom: f32,
     dark: bool,
     keymap: keymap.KeyMap,
-    prompt: enum { none, command, search } = .none,
+    prompt: enum { none, command, search, contents } = .none,
     command_buffer: [command_len_max]u8,
     command_len: u32,
+    outline: ?document.Outline = null,
+    outline_pending: bool = false,
+    contents_selected: ?u32 = null,
+    contents_ordinal: u32 = 0,
+    contents_first: u32 = 0,
+    contents_count: u32 = 0,
     message_buffer: [message_len_max]u8,
     message_len: u32,
     hints: links.Hints = .{},
@@ -161,7 +172,7 @@ pub const State = struct {
     search_visible: bool = false,
     /// The search cursor persists independently of scrolling and resizing.
     search_selection: ?search.Navigation.Match = null,
-    /// Positions on either side of link and search jumps, in chronological order.
+    /// Positions on either side of link, search and outline jumps, in chronological order.
     jumps: [64]Position = undefined,
     jump_index: usize = 0,
     jump_end: usize = 0,
@@ -202,7 +213,7 @@ pub const State = struct {
             .key => |key| {
                 state.message_len = 0;
                 if (state.hints.mode != .off) return state.editHints(key);
-                if (state.prompt != .none) return state.editCommand(key);
+                if (state.prompt != .none) return state.editPrompt(key);
                 const action = state.keymap.feed(key) orelse if (key == .escape) .hide_search else return .none;
                 const before = if (state.search_request != null) state.position() else null;
                 const effect = state.apply(action);
@@ -221,6 +232,7 @@ pub const State = struct {
                 const old_width = state.geometry.view_width;
                 state.size = size;
                 state.relayout();
+                if (state.prompt == .contents) state.revealContents();
                 if (state.geometry.view_width != old_width and state.document.page_sizes.len > 0)
                     state.panToPage(state.centrePage(), .if_hidden);
                 if (cancel_lookup) return .cancel_links;
@@ -238,8 +250,24 @@ pub const State = struct {
                 state.search_selection = null;
                 state.search_visible = false;
                 if (state.search_query) |*query| query.generation = doc.generation;
+                state.outline = null;
+                state.outline_pending = false;
+                const first_load = state.document.generation == 0;
                 state.document = doc;
                 state.relayout();
+                if (state.prompt == .contents) {
+                    if (first_load) {
+                        state.outline_pending = true;
+                        return .find_outline;
+                    }
+                    state.prompt = .none;
+                }
+            },
+            .outline => |result| {
+                if (result.generation != state.document.generation) return .none;
+                state.outline = result.data;
+                state.outline_pending = false;
+                if (state.prompt == .contents) state.selectInitialHeading();
             },
             .links => |result| {
                 if (!state.expectsLinks(result.id)) return .none;
@@ -294,7 +322,8 @@ pub const State = struct {
     }
 
     pub fn layout(state: *const State, frame: *Frame) void {
-        tiling.layout(state.geometry, state.anchor, state.pan_x, .{
+        frame.contents = if (state.prompt == .contents) state.contents() else null;
+        if (frame.contents == null) tiling.layout(state.geometry, state.anchor, state.pan_x, .{
             .generation = state.document.generation,
             .dark = state.dark,
         }, state.prefetch, &frame.tiles);
@@ -344,6 +373,18 @@ pub const State = struct {
                     state.search_request = null;
                     return .cancel_search;
                 }
+            },
+            .open_contents => {
+                state.prompt = .contents;
+                state.command_len = 0;
+                state.selectInitialHeading();
+                const cancel_search = state.search_request != null;
+                state.search_request = null;
+                if (state.outline == null and !state.outline_pending and state.document.generation != 0) {
+                    state.outline_pending = true;
+                    return .find_outline;
+                }
+                if (cancel_search) return .cancel_search;
             },
             .open_search => {
                 state.prompt = .search;
@@ -589,8 +630,74 @@ pub const State = struct {
         return .find_text;
     }
 
-    fn editCommand(state: *State, key: terminal.Key) Effect {
+    fn contents(state: *const State) Contents {
+        return .{
+            .outline = state.outline,
+            .filter = state.command_buffer[0..state.command_len],
+            .selected = state.contents_selected,
+            .first = state.contents_first,
+            .count = state.contents_count,
+        };
+    }
+
+    fn selectInitialHeading(state: *State) void {
+        state.contents_first = 0;
+        state.contents_selected = null;
+        if (state.outline != null and state.document.page_sizes.len > 0) {
+            var nearest: ?struct { page: u32, y: f32 } = null;
+            const page = state.document.page_sizes[state.anchor.page];
+            const page_height: f32 = @floatFromInt(state.geometry.pageHeight(state.anchor.page));
+            const top = state.anchor.y / page.height + @as(f32, @floatFromInt(state.size.cell_height)) / page_height;
+            for (state.outline.?.entries, 0..) |entry, index| {
+                const dest = entry.destination orelse continue;
+                const y = std.math.clamp(dest.y orelse 0, 0, 1);
+                if (dest.page > state.anchor.page or (dest.page == state.anchor.page and y > top)) continue;
+                if (nearest) |prev| {
+                    if (dest.page < prev.page or (dest.page == prev.page and y < prev.y)) continue;
+                }
+                nearest = .{ .page = dest.page, .y = y };
+                state.contents_selected = @intCast(index);
+            }
+        }
+        state.filterContents();
+    }
+
+    fn filterContents(state: *State) void {
+        var iter = state.contents().iterator();
+        var first_match: ?u32 = null;
+        var ordinal: ?u32 = null;
+        var count: u32 = 0;
+        while (iter.next()) |index| : (count += 1) {
+            if (first_match == null) first_match = index;
+            if (state.contents_selected == index) ordinal = count;
+        }
+        if (ordinal == null) state.contents_selected = first_match;
+        state.contents_ordinal = ordinal orelse 0;
+        state.contents_count = count;
+        state.revealContents();
+    }
+
+    fn revealContents(state: *State) void {
+        const rows = @max(1, state.size.rows -| 3);
+        const selected = state.contents_ordinal;
+        state.contents_first = std.math.clamp(state.contents_first, selected + 1 -| rows, @min(selected, state.contents_count -| rows));
+    }
+
+    fn moveContents(state: *State, delta: i64) void {
+        if (state.contents_count == 0) return;
+        const target: u32 = @intCast(std.math.clamp(@as(i64, state.contents_ordinal) + delta, 0, state.contents_count - 1));
+        if (state.contents_ordinal == target) return;
+        var iter = state.contents().iterator();
+        for (0..target) |_| _ = iter.next();
+        state.contents_selected = iter.next();
+        state.contents_ordinal = target;
+        state.revealContents();
+    }
+
+    fn editPrompt(state: *State, key: terminal.Key) Effect {
         std.debug.assert(state.prompt != .none);
+        const editing_contents = state.prompt == .contents;
+        const old_len = state.command_len;
         switch (key) {
             .char => |char| {
                 var utf8: [4]u8 = undefined;
@@ -601,7 +708,7 @@ pub const State = struct {
             },
             .backspace => {
                 if (state.command_len == 0) {
-                    state.prompt = .none;
+                    if (!editing_contents) state.prompt = .none;
                 } else {
                     // Drop the last whole character.
                     state.command_len -= 1;
@@ -610,8 +717,33 @@ pub const State = struct {
                     }
                 }
             },
-            .escape, .ctrl => state.prompt = .none,
+            .escape => state.prompt = .none,
+            .ctrl => |letter| {
+                if (!editing_contents or letter == 'c') {
+                    state.prompt = .none;
+                } else switch (letter) {
+                    'n' => state.moveContents(1),
+                    'p' => state.moveContents(-1),
+                    'u' => state.command_len = 0,
+                    else => {},
+                }
+            },
+            .down => if (editing_contents) state.moveContents(1),
+            .up => if (editing_contents) state.moveContents(-1),
+            .page_down => if (editing_contents) state.moveContents(@max(1, state.size.rows -| 3)),
+            .page_up => if (editing_contents) state.moveContents(-@as(i64, @max(1, state.size.rows -| 3))),
+            .home => if (editing_contents) state.moveContents(-std.math.maxInt(i32)),
+            .end => if (editing_contents) state.moveContents(std.math.maxInt(i32)),
             .enter => {
+                if (editing_contents) {
+                    if (state.size.rows <= 3) return .none;
+                    const index = state.contents_selected orelse return .none;
+                    const destination = state.outline.?.entries[index].destination orelse
+                        return state.update(.{ .message = "Heading has no supported destination" });
+                    state.prompt = .none;
+                    state.followPosition(destination);
+                    return .none;
+                }
                 const prompt = state.prompt;
                 state.prompt = .none;
                 const line = state.command_buffer[0..state.command_len];
@@ -635,10 +767,11 @@ pub const State = struct {
             },
             else => {},
         }
+        if (editing_contents and state.command_len != old_len) state.filterContents();
         return .none;
     }
 
-    /// Commands: `<page>`, `q`, `zoom <percent>`, `dark`, `reload`.
+    /// Commands: `<page>`, `q`, `zoom <percent>`, `dark`, `reload`, `toc`.
     fn runCommand(state: *State, line: []const u8) Effect {
         var words = std.mem.tokenizeScalar(u8, line, ' ');
         const name = words.next() orelse return .none;
@@ -653,6 +786,10 @@ pub const State = struct {
         if (std.mem.eql(u8, name, "reload")) return .reload;
         if (std.mem.eql(u8, name, "noh")) return state.apply(.hide_search);
         if (std.mem.eql(u8, name, "dark")) return state.apply(.toggle_dark);
+        if (std.mem.eql(u8, name, "toc")) {
+            if (argument != null) return state.update(.{ .message = "usage: toc" });
+            return state.apply(.open_contents);
+        }
         if (std.mem.eql(u8, name, "zoom")) {
             // Plain decimals only: parseFloat also takes `nan` and hex.
             const text = argument orelse "";
@@ -669,14 +806,23 @@ pub const State = struct {
     /// message or else the file name, with the position on the right.
     fn writeStatus(state: *const State, frame: *Frame) void {
         var writer: std.Io.Writer = .fixed(&frame.status_buffer);
-        frame.status_keep_end = state.prompt != .none;
-        if (state.prompt != .none) {
+        frame.status_keep_end = state.prompt == .command or state.prompt == .search;
+        if (frame.status_keep_end) {
             writer.print("{c}{s}", .{ if (state.prompt == .search) @as(u8, '/') else ':', state.command_buffer[0..state.command_len] }) catch {};
             frame.status_left_len = @intCast(writer.end);
             frame.status_right_len = 0;
             return;
         }
         const message = state.message_buffer[0..state.message_len];
+        if (state.prompt == .contents) {
+            writer.writeAll(if (message.len > 0) message else if (state.size.rows <= 3)
+                "Enlarge to see headings  Esc close"
+            else
+                "Enter jump  Esc close") catch {};
+            frame.status_left_len = @intCast(writer.end);
+            frame.status_right_len = 0;
+            return;
+        }
         const hints = &state.hints;
         if (hints.mode != .off) {
             switch (hints.mode) {

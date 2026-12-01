@@ -394,6 +394,19 @@ ptz_status ptz_mupdf_open(const unsigned char *bytes, size_t length, size_t budg
     return PTZ_OK;
 }
 
+/* Get PDF geometry without loading the target page's links and annotations. */
+static fz_rect page_bounds(ptz_document *doc, int page)
+{
+    fz_context *ctx = doc->ctx;
+    pdf_document *pdf = pdf_specifics(ctx, doc->handle);
+    if (!pdf) return load_page(doc, page)->bounds;
+    pdf_obj *obj = pdf_lookup_page_obj(ctx, pdf, page);
+    fz_rect bounds;
+    fz_matrix matrix;
+    pdf_page_obj_transform_box(ctx, obj, &bounds, &matrix, FZ_CROP_BOX);
+    return fz_transform_rect(bounds, matrix);
+}
+
 ptz_status ptz_mupdf_page_size(ptz_document *doc, uint32_t page, float *width, float *height)
 {
     if (page >= (uint32_t)doc->page_count) return PTZ_PAGE_NOT_FOUND;
@@ -402,18 +415,7 @@ ptz_status ptz_mupdf_page_size(ptz_document *doc, uint32_t page, float *width, f
         uint64_t errors = doc->errors;
         ptz_status status = PTZ_OK;
         fz_try(doc->ctx) {
-            fz_rect bounds;
-            pdf_document *pdf = pdf_specifics(doc->ctx, doc->handle);
-            if (pdf) {
-                /* Layout needs the transformed crop box. Loading a PDF page
-                 * would also initialize its links and annotations. */
-                pdf_obj *obj = pdf_lookup_page_obj(doc->ctx, pdf, (int)page);
-                fz_matrix matrix;
-                pdf_page_obj_transform_box(doc->ctx, obj, &bounds, &matrix, FZ_CROP_BOX);
-                bounds = fz_transform_rect(bounds, matrix);
-            } else {
-                bounds = load_page(doc, (int)page)->bounds;
-            }
+            fz_rect bounds = page_bounds(doc, (int)page);
             *width = bounds.x1 - bounds.x0;
             *height = bounds.y1 - bounds.y0;
         }
@@ -427,6 +429,37 @@ ptz_status ptz_mupdf_page_size(ptz_document *doc, uint32_t page, float *width, f
         drop_pages(doc);
         fz_empty_store(doc->ctx);
     }
+}
+
+/* A bad destination should not prevent reading the rest of the navigation. */
+static int resolve_destination(ptz_document *doc, const char *uri, int source_page,
+                               fz_rect source_bounds, float *x, float *y)
+{
+    fz_context *ctx = doc->ctx;
+    int target = -1;
+    fz_var(target);
+    fz_try(ctx) {
+        fz_link_dest dest = fz_resolve_link_dest(ctx, doc->handle, uri);
+        if (dest.loc.page >= 0 && dest.loc.chapter >= 0 &&
+            dest.loc.chapter < fz_count_chapters(ctx, doc->handle) &&
+            dest.loc.page < fz_count_chapter_pages(ctx, doc->handle, dest.loc.chapter)) {
+            target = fz_page_number_from_location(ctx, doc->handle, dest.loc);
+            if (target >= 0 && target < doc->page_count &&
+                (isfinite(dest.x) || isfinite(dest.y))) {
+                fz_rect bounds = target == source_page ? source_bounds : page_bounds(doc, target);
+                float width = bounds.x1 - bounds.x0;
+                float height = bounds.y1 - bounds.y0;
+                if (width > 0 && isfinite(width)) *x = (dest.x - bounds.x0) / width;
+                if (height > 0 && isfinite(height)) *y = (dest.y - bounds.y0) / height;
+            }
+        }
+    }
+    fz_catch(ctx) {
+        if (fz_caught(ctx) == FZ_ERROR_SYSTEM || fz_caught(ctx) == FZ_ERROR_LIMIT)
+            fz_rethrow(ctx);
+        target = -1;
+    }
+    return target >= 0 && target < doc->page_count ? target : -1;
 }
 
 ptz_status ptz_mupdf_links(ptz_document *doc, uint32_t page, const ptz_rect *region,
@@ -446,7 +479,6 @@ ptz_status ptz_mupdf_links(ptz_document *doc, uint32_t page, const ptz_rect *reg
         if (!(width > 0) || !(height > 0) || !isfinite(width) || !isfinite(height))
             fz_throw(ctx, FZ_ERROR_FORMAT, "invalid link bounds");
         links = fz_load_links(ctx, loaded->page);
-        pdf_document *pdf = pdf_specifics(ctx, doc->handle);
         for (fz_link *link = links; link; link = link->next) {
             fz_rect rect = link->rect;
             if (!link->uri || !link->uri[0] ||
@@ -468,43 +500,8 @@ ptz_status ptz_mupdf_links(ptz_document *doc, uint32_t page, const ptz_rect *reg
             if (entry.area.x0 >= entry.area.x1 || entry.area.y0 >= entry.area.y1)
                 continue;
             if (!fz_is_external_link(ctx, link->uri)) {
-                int target = -1;
-                fz_var(target);
-                fz_try(ctx) {
-                    fz_link_dest dest = fz_resolve_link_dest(ctx, doc->handle, link->uri);
-                    if (dest.loc.page >= 0 && dest.loc.chapter >= 0 &&
-                        dest.loc.chapter < fz_count_chapters(ctx, doc->handle) &&
-                        dest.loc.page < fz_count_chapter_pages(ctx, doc->handle, dest.loc.chapter)) {
-                        target = fz_page_number_from_location(ctx, doc->handle, dest.loc);
-                        if (target >= 0 && target < doc->page_count &&
-                            (isfinite(dest.x) || isfinite(dest.y))) {
-                            fz_rect target_bounds;
-                            if (target == (int)page) {
-                                target_bounds = bounds;
-                            } else if (pdf) {
-                                // A table of contents can target hundreds of pages.
-                                // Get their geometry without loading their annotations.
-                                fz_matrix matrix;
-                                pdf_obj *obj = pdf_lookup_page_obj(ctx, pdf, target);
-                                pdf_page_obj_transform_box(ctx, obj, &target_bounds, &matrix, FZ_CROP_BOX);
-                                target_bounds = fz_transform_rect(target_bounds, matrix);
-                            } else {
-                                target_bounds = load_page(doc, target)->bounds;
-                            }
-                            float w = target_bounds.x1 - target_bounds.x0;
-                            float h = target_bounds.y1 - target_bounds.y0;
-                            if (w > 0 && isfinite(w)) entry.x = (dest.x - target_bounds.x0) / w;
-                            if (h > 0 && isfinite(h)) entry.y = (dest.y - target_bounds.y0) / h;
-                        }
-                    }
-                }
-                fz_catch(ctx) {
-                    if (fz_caught(ctx) == FZ_ERROR_SYSTEM || fz_caught(ctx) == FZ_ERROR_LIMIT)
-                        fz_rethrow(ctx);
-                    continue;
-                }
-                if (target < 0 || target >= doc->page_count) continue;
-                entry.page = target;
+                entry.page = resolve_destination(doc, link->uri, (int)page, bounds, &entry.x, &entry.y);
+                if (entry.page < 0) continue;
                 entry.uri = NULL;
             }
             if (callback(user, &entry)) break;
@@ -516,6 +513,100 @@ ptz_status ptz_mupdf_links(ptz_document *doc, uint32_t page, const ptz_rect *reg
     fz_catch(ctx) {
         status = caught_error(doc);
     }
+    return status;
+}
+
+/* MuPDF's PDF iterator verifies the entire outline recursively before our
+ * bounded walk can start. Check its work and stack bounds first. */
+static bool pdf_outline_within_limits(fz_context *ctx, pdf_document *pdf, uint32_t depth_limit)
+{
+    uint32_t remaining = 32768;
+    pdf_obj *siblings[depth_limit];
+    uint32_t depth = 0;
+    pdf_obj *node = pdf_dict_getp(ctx, pdf_trailer(ctx, pdf), "Root/Outlines/First");
+    for (;;) {
+        while (node && pdf_is_dict(ctx, node)) {
+            if (remaining == 0) return false;
+            remaining--;
+            pdf_obj *next = pdf_dict_get(ctx, node, PDF_NAME(Next));
+            pdf_obj *child = pdf_dict_get(ctx, node, PDF_NAME(First));
+            if (child) {
+                if (depth + 1 == depth_limit) return false;
+                siblings[depth++] = next;
+                node = child;
+            } else {
+                node = next;
+            }
+        }
+        if (depth == 0) return true;
+        node = siblings[--depth];
+    }
+}
+
+ptz_status ptz_mupdf_outline(ptz_document *doc, uint32_t depth_limit,
+                             ptz_heading_callback callback, void *user, bool *incomplete)
+{
+    fz_context *ctx = doc->ctx;
+    fz_outline_iterator *iter = NULL;
+    ptz_status status = PTZ_OK;
+    *incomplete = false;
+    doc->exhausted = 0;
+    uint64_t warnings = doc->warnings;
+    uint64_t errors = doc->errors;
+    fz_var(iter);
+    fz_try(ctx) {
+        pdf_document *pdf = pdf_specifics(ctx, doc->handle);
+        if (pdf && !pdf_outline_within_limits(ctx, pdf, depth_limit)) {
+            *incomplete = true;
+            goto done;
+        }
+        /* Use the iterator so PDF outlines need not be materialized as a tree. */
+        iter = fz_new_outline_iterator(ctx, doc->handle);
+        uint32_t depth = 0;
+        while (iter) {
+            const fz_outline_item *item = fz_outline_iterator_item(ctx, iter);
+            if (!item) break;
+            ptz_heading heading = { .title = item->title, .depth = depth, .page = -1, .x = NAN, .y = NAN };
+            if (item->uri && item->uri[0] && !fz_is_external_link(ctx, item->uri))
+                heading.page = resolve_destination(doc, item->uri, -1, fz_empty_rect, &heading.x, &heading.y);
+            if (callback(user, &heading)) {
+                *incomplete = true;
+                break;
+            }
+            int down = fz_outline_iterator_down(ctx, iter);
+            if (down == 0) {
+                if (++depth >= depth_limit) {
+                    *incomplete = true;
+                    break;
+                }
+                continue;
+            }
+            /* PDF leaves the iterator at an insertion point after a move
+             * returning 1. Undo that move before looking for a sibling. */
+            if (down == 1 && fz_outline_iterator_up(ctx, iter) != 0) {
+                *incomplete = true;
+                break;
+            }
+            while (fz_outline_iterator_next(ctx, iter) != 0) {
+                if (depth == 0) {
+                    goto done;
+                }
+                if (fz_outline_iterator_up(ctx, iter) != 0) {
+                    *incomplete = true;
+                    goto done;
+                }
+                depth--;
+            }
+        }
+    done:;
+    }
+    fz_always(ctx) {
+        fz_drop_outline_iterator(ctx, iter);
+    }
+    fz_catch(ctx) {
+        status = caught_error(doc);
+    }
+    if (doc->warnings != warnings || doc->errors != errors) *incomplete = true;
     return status;
 }
 

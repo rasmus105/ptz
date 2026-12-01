@@ -8,6 +8,14 @@ const std = @import("std");
 const document = @import("main.zig");
 
 // ====================================================================================================
+// Constants
+// ====================================================================================================
+
+const outline_entries_max = 8192;
+const heading_bytes_max = 4096;
+const outline_title_bytes_max = 4 * 1024 * 1024;
+
+// ====================================================================================================
 // Types
 // ====================================================================================================
 
@@ -70,6 +78,52 @@ const LinkCollector = struct {
             collector.failure = error.OutOfMemory;
             return 1;
         };
+        return 0;
+    }
+};
+
+const Heading = extern struct {
+    title: ?[*:0]const u8,
+    depth: u32,
+    page: i32,
+    x: f32,
+    y: f32,
+};
+
+const OutlineCollector = struct {
+    gpa: std.mem.Allocator,
+    entries: std.ArrayList(document.Outline.Entry) = .empty,
+    parents: [document.outline_depth_max]u32 = undefined,
+    title_bytes: usize = 0,
+    title_clipped: bool = false,
+
+    fn append(context: *anyopaque, heading: *const Heading) callconv(.c) c_int {
+        const collector: *OutlineCollector = @ptrCast(@alignCast(context));
+        var title: []const u8 = if (heading.title) |ptr| std.mem.span(ptr) else "";
+        if (title.len > heading_bytes_max) {
+            var end: usize = heading_bytes_max;
+            while (end > 0 and title[end] & 0xc0 == 0x80) end -= 1;
+            title = title[0..end];
+            collector.title_clipped = true;
+        }
+        if (collector.entries.items.len == outline_entries_max or title.len > outline_title_bytes_max - collector.title_bytes)
+            return 1;
+        const index: u32 = @intCast(collector.entries.items.len);
+        const depth = heading.depth;
+        collector.entries.ensureUnusedCapacity(collector.gpa, 1) catch return 1;
+        const copy = collector.gpa.dupe(u8, title) catch return 1;
+        collector.entries.appendAssumeCapacity(.{
+            .title = copy,
+            .parent = if (depth == 0) null else collector.parents[depth - 1],
+            .depth = @intCast(depth),
+            .destination = if (heading.page < 0) null else .{
+                .page = @intCast(heading.page),
+                .x = if (std.math.isFinite(heading.x)) heading.x else null,
+                .y = if (std.math.isFinite(heading.y)) heading.y else null,
+            },
+        });
+        collector.parents[depth] = index;
+        collector.title_bytes += title.len;
         return 0;
     }
 };
@@ -140,6 +194,16 @@ pub const Document = struct {
         if (collector.failure) |err| return err;
     }
 
+    pub fn outline(doc: *const Document, gpa: std.mem.Allocator) document.Outline {
+        if (doc.pageCount() == 0) return .{};
+        engine_lock.lockUncancelable(doc.io);
+        defer engine_lock.unlock(doc.io);
+        var collector: OutlineCollector = .{ .gpa = gpa };
+        var incomplete = false;
+        const status = ptz_mupdf_outline(doc.handle, document.outline_depth_max, OutlineCollector.append, &collector, &incomplete);
+        return .{ .entries = collector.entries.items, .incomplete = incomplete or collector.title_clipped or status != .ok };
+    }
+
     pub fn searchPage(doc: *const Document, page: u32, query: [:0]const u8, parts: []document.MatchPart) document.Error!document.PageMatches {
         if (page >= doc.page_count) return error.PageNotFound;
         if (query.len == 0 or std.mem.findScalar(u8, query, 0) != null) return .{ .parts = parts[0..0], .truncated = false };
@@ -183,6 +247,7 @@ extern fn ptz_mupdf_open(bytes: [*]const u8, length: usize, budget: usize, repla
 extern fn ptz_mupdf_close(doc: *Handle) void;
 extern fn ptz_mupdf_page_size(doc: *Handle, page: u32, width: *f32, height: *f32) Status;
 extern fn ptz_mupdf_links(doc: *Handle, page: u32, region: *const document.Rect, callback: *const fn (*anyopaque, *const Link) callconv(.c) c_int, context: *anyopaque) Status;
+extern fn ptz_mupdf_outline(doc: *Handle, depth_limit: u32, callback: *const fn (*anyopaque, *const Heading) callconv(.c) c_int, context: *anyopaque, incomplete: *bool) Status;
 extern fn ptz_mupdf_search(doc: *Handle, page: u32, query: [*:0]const u8, parts: [*]document.MatchPart, capacity: usize, count: *usize, truncated: *bool) Status;
 extern fn ptz_mupdf_render(doc: *Handle, page: u32, page_width: u32, page_height: u32, x: u32, y: u32, width: u32, height: u32, pixels: [*]u8) Status;
 

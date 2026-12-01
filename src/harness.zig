@@ -511,6 +511,7 @@ fn fuzzCheck(io: std.Io, gpa: std.mem.Allocator, emulator: *Emulator, viewer: *a
 
 /// Counts missing page pixels independently of the tiles selected for rendering.
 fn uncoveredPixels(viewer: *const app.App, screen: Emulator.Screenshot) u64 {
+    if (viewer.frame.contents != null) return 0;
     // Where pages are, worked out from the geometry rather than the tiles.
     const state = &viewer.state;
     const geometry = state.geometry;
