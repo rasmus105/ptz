@@ -37,10 +37,13 @@
 
 - [x] Browse sibling files (`H` / `L`) and open from a directory
 
-## vX.Y.Z
+## v0.5.1
 
 - [x] Keep zoom when switching files
 - [x] Searchable TOC (`t` / `:toc`)
+
+## vX.Y.Z
+
 - [ ] Text selection/copying??
 - [ ] Remember last position? (local state)
 - [ ] Tmux support
