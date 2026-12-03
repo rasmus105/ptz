@@ -42,6 +42,10 @@
 - [x] Keep zoom when switching files
 - [x] Searchable TOC (`t` / `:toc`)
 
+## v0.5.2
+
+- [x] Softer, image-preserving dark mode with terminal theme detection
+
 ## vX.Y.Z
 
 - [ ] Text selection/copying??
