@@ -754,9 +754,168 @@ ptz_status ptz_mupdf_search(ptz_document *doc, uint32_t page, const char *query,
     }
 }
 
+/* Observe image draws while rendering the original composite. Preserving the
+ * rectangle, including its original background, keeps light-on-dark and
+ * dark-on-light details in transparent illustrations readable. */
+typedef struct {
+    fz_device super;
+    fz_irect bitmap, clip;
+    uint32_t *coverage;
+    size_t stride;
+    bool covered;
+    int mask_depth, pattern_depth;
+    fz_rect pattern_area;
+    bool pattern_protected;
+} RecolorDevice;
+
+static void protect_image(fz_context *ctx, RecolorDevice *dev, fz_rect area)
+{
+    if (dev->covered) return;
+    area = fz_intersect_rect(area, fz_rect_from_irect(dev->clip));
+    fz_irect rect = fz_intersect_irect(fz_irect_from_rect(area), dev->clip);
+    if (fz_is_empty_irect(rect)) return;
+    if (rect.x0 == dev->bitmap.x0 && rect.y0 == dev->bitmap.y0 &&
+        rect.x1 == dev->bitmap.x1 && rect.y1 == dev->bitmap.y1) {
+        dev->covered = true;
+        return;
+    }
+
+    /* Rectangle corner differences allow even hundreds of overlapping images
+     * to be marked in constant time each. Expand them in the recolor pass.
+     * Allocate only if an image covers a proper subset of the bitmap. */
+    if (!dev->coverage) {
+        dev->stride = (size_t)(dev->bitmap.x1 - dev->bitmap.x0) + 1;
+        size_t rows = (size_t)(dev->bitmap.y1 - dev->bitmap.y0) + 1;
+        dev->coverage = fz_calloc(ctx, rows, dev->stride * sizeof(*dev->coverage));
+    }
+    size_t x0 = rect.x0 - dev->bitmap.x0, x1 = rect.x1 - dev->bitmap.x0;
+    size_t y0 = (size_t)(rect.y0 - dev->bitmap.y0) * dev->stride;
+    size_t y1 = (size_t)(rect.y1 - dev->bitmap.y0) * dev->stride;
+    dev->coverage[y0 + x0]++;
+    dev->coverage[y0 + x1]--;
+    dev->coverage[y1 + x0]--;
+    dev->coverage[y1 + x1]++;
+}
+
+static void observe_image(fz_context *ctx, fz_device *device, fz_image *image, fz_matrix ctm, float alpha)
+{
+    RecolorDevice *dev = (RecolorDevice *)device;
+    if (alpha > 0 && image->w > 0 && image->h > 0 && dev->mask_depth == 0) {
+        if (dev->pattern_depth > 0) {
+            if (!dev->pattern_protected) {
+                protect_image(ctx, dev, dev->pattern_area);
+                dev->pattern_protected = true;
+            }
+        } else {
+            fz_rect area = fz_transform_rect(fz_unit_rect, ctm);
+            protect_image(ctx, dev, fz_intersect_rect(area, fz_device_current_scissor(ctx, device)));
+        }
+    }
+}
+
+static void recolor_fill_image(fz_context *ctx, fz_device *device, fz_image *image, fz_matrix ctm,
+                               float alpha, fz_color_params params)
+{
+    observe_image(ctx, device, image, ctm, alpha);
+    fz_fill_image(ctx, device->passthrough, image, ctm, alpha, params);
+}
+
+static void recolor_fill_image_mask(fz_context *ctx, fz_device *device, fz_image *image, fz_matrix ctm,
+                                    fz_colorspace *cs, const float *color, float alpha, fz_color_params params)
+{
+    /* Monochrome scanned pages can be painted as image stencils. */
+    observe_image(ctx, device, image, ctm, alpha);
+    fz_fill_image_mask(ctx, device->passthrough, image, ctm, cs, color, alpha, params);
+}
+
+static void recolor_begin_mask(fz_context *ctx, fz_device *device, fz_rect area, int luminosity,
+                               fz_colorspace *cs, const float *bc, fz_color_params params)
+{
+    ((RecolorDevice *)device)->mask_depth++;
+    fz_begin_mask(ctx, device->passthrough, area, luminosity, cs, bc, params);
+}
+
+static void recolor_end_mask(fz_context *ctx, fz_device *device, fz_function *fn)
+{
+    fz_end_mask_tr(ctx, device->passthrough, fn);
+    ((RecolorDevice *)device)->mask_depth--;
+}
+
+static int recolor_begin_tile(fz_context *ctx, fz_device *device, fz_rect area, fz_rect view,
+                              float xstep, float ystep, fz_matrix ctm, int id, int doc_id)
+{
+    RecolorDevice *dev = (RecolorDevice *)device;
+    if (dev->pattern_depth++ == 0) {
+        dev->pattern_area = fz_transform_rect(area, ctm);
+        /* The current stack entry is the area in pattern coordinates. Its
+         * parent, if any, is the clip in device coordinates. */
+        if (device->container_len > 1)
+            dev->pattern_area = fz_intersect_rect(dev->pattern_area, device->container[device->container_len - 2].scissor);
+        dev->pattern_protected = false;
+    }
+    /* A cache hit skips the draws inside a pattern. Replay its cell in dark
+     * mode to discover any images, then protect the entire repeated area. */
+    (void)id;
+    return fz_begin_tile_tid(ctx, device->passthrough, area, view, xstep, ystep, ctm, 0, doc_id);
+}
+
+static void recolor_end_tile(fz_context *ctx, fz_device *device)
+{
+    fz_end_tile(ctx, device->passthrough);
+    ((RecolorDevice *)device)->pattern_depth--;
+}
+
+static void recolor_drop(fz_context *ctx, fz_device *device)
+{
+    fz_free(ctx, ((RecolorDevice *)device)->coverage);
+    fz_drop_device(ctx, device->passthrough);
+}
+
+static void recolor_pixels(unsigned char *pixels, uint32_t width, uint32_t height,
+                          const ptz_palette *palette, RecolorDevice *dev)
+{
+    if (dev && dev->covered) return;
+    /* Most document pixels are gray. Use a ramp with the exact requested
+     * paper/ink endpoints and preserve the original antialiasing weights. */
+    uint8_t ramp[256][3];
+    for (int i = 0; i < 256; i++)
+        for (int c = 0; c < 3; c++)
+            ramp[i][c] = (palette->foreground[c] * (255 - i) + palette->background[c] * i + 127) / 255;
+
+    uint32_t *row = dev ? dev->coverage : NULL;
+    for (uint32_t y = 0; y < height; y++) {
+        uint32_t running = 0;
+        for (uint32_t x = 0; x < width; x++, pixels += 4) {
+            if (row) {
+                if (y) row[x] += (row - dev->stride)[x];
+                running += row[x];
+                if (running) continue;
+            }
+            if (pixels[0] == pixels[1] && pixels[1] == pixels[2]) {
+                memcpy(pixels, ramp[pixels[0]], 3);
+                continue;
+            }
+            /* Reverse lightness around the theme ramp, retaining channel
+             * differences and reducing chroma only to fit the RGB gamut. */
+            float luma = 0.299f*pixels[0] + 0.587f*pixels[1] + 0.114f*pixels[2];
+            float strength = 1, target[3], delta[3];
+            for (int c = 0; c < 3; c++) {
+                target[c] = palette->foreground[c] + ((float)palette->background[c] - palette->foreground[c]) * (luma / 255);
+                delta[c] = pixels[c] - luma;
+                if (delta[c] > 0) strength = fminf(strength, (255 - target[c]) / delta[c]);
+                if (delta[c] < 0) strength = fminf(strength, -target[c] / delta[c]);
+            }
+            for (int c = 0; c < 3; c++)
+                pixels[c] = (uint8_t)fminf(255, fmaxf(0, target[c] + strength * delta[c] + 0.5f));
+        }
+        if (row) row += dev->stride;
+    }
+}
+
 ptz_status ptz_mupdf_render(ptz_document *doc, uint32_t page, uint32_t page_width,
                             uint32_t page_height, uint32_t x, uint32_t y,
-                            uint32_t width, uint32_t height, unsigned char *pixels)
+                            uint32_t width, uint32_t height, unsigned char *pixels,
+                            const ptz_palette *palette)
 {
     if (page >= (uint32_t)doc->page_count) return PTZ_PAGE_NOT_FOUND;
     if (!page_width || !page_height || page_width > PAGE_PIXELS_MAX ||
@@ -764,6 +923,7 @@ ptz_status ptz_mupdf_render(ptz_document *doc, uint32_t page, uint32_t page_widt
         return PTZ_FILE_TOO_BIG;
     if (!width || !height || x >= page_width || y >= page_height) {
         memset(pixels, 255, (size_t)width * height * 4);
+        if (palette) recolor_pixels(pixels, width, height, palette, NULL);
         return PTZ_OK;
     }
     if (x > INT_MAX - width || y > INT_MAX - height) return PTZ_FILE_TOO_BIG;
@@ -815,11 +975,26 @@ ptz_status ptz_mupdf_render(ptz_document *doc, uint32_t page, uint32_t page_widt
             fz_irect bitmap = {(int)x, (int)y, (int)(x + width), (int)(y + height)};
             pixmap = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_rgb(ctx), bitmap, NULL, 1, pixels);
             device = fz_new_draw_device_with_bbox(ctx, fz_identity, pixmap, &clip);
+            if (palette) {
+                RecolorDevice *recolor = fz_new_derived_passthrough_device(ctx, device, RecolorDevice);
+                recolor->bitmap = bitmap;
+                recolor->clip = clip;
+                recolor->super.drop_device = recolor_drop;
+                recolor->super.fill_image = recolor_fill_image;
+                recolor->super.fill_image_mask = recolor_fill_image_mask;
+                recolor->super.begin_mask = recolor_begin_mask;
+                recolor->super.end_mask = recolor_end_mask;
+                recolor->super.begin_tile = recolor_begin_tile;
+                recolor->super.end_tile = recolor_end_tile;
+                fz_drop_device(ctx, device);
+                device = &recolor->super;
+            }
             fz_cookie cookie = {0};
             fz_run_display_list(ctx, loaded->list, device, transform, fz_rect_from_irect(clip), &cookie);
             fz_close_device(ctx, device);
             if (cookie.errors || cookie.incomplete || doc->errors != errors)
                 fz_throw(ctx, FZ_ERROR_FORMAT, "cannot render page completely");
+            if (palette) recolor_pixels(pixels, width, height, palette, (RecolorDevice *)device);
         }
         fz_always(ctx) {
             fz_drop_device(ctx, device);

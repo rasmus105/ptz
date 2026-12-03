@@ -40,6 +40,10 @@ typedef struct {
     float x, y;
 } ptz_heading;
 
+typedef struct {
+    uint8_t background[3], foreground[3];
+} ptz_palette;
+
 /* Strings are borrowed during the callback. A nonzero return stops the walk. */
 typedef int (*ptz_link_callback)(void *user, const ptz_link *link);
 typedef int (*ptz_heading_callback)(void *user, const ptz_heading *heading);
@@ -57,6 +61,7 @@ ptz_status ptz_mupdf_search(ptz_document *doc, uint32_t page, const char *query,
                             ptz_match_part *parts, size_t capacity, size_t *count, bool *truncated);
 ptz_status ptz_mupdf_render(ptz_document *doc, uint32_t page, uint32_t page_width,
                             uint32_t page_height, uint32_t x, uint32_t y,
-                            uint32_t width, uint32_t height, unsigned char *pixels);
+                            uint32_t width, uint32_t height, unsigned char *pixels,
+                            const ptz_palette *palette);
 
 #endif

@@ -52,6 +52,7 @@ pub const Options = struct {
     /// Page to show first, counting from 1.
     page: u32,
     dark: bool,
+    palette: document.Palette = .soft,
     watch: bool,
     medium: graphics.Medium,
 };
@@ -143,7 +144,7 @@ pub const App = struct {
             .resized = false,
             .open_error = null,
         };
-        app.renderer.init(io, gpa, options.path, options.medium, wake_fd);
+        app.renderer.init(io, gpa, options.path, options.medium, options.palette, wake_fd);
     }
 
     pub fn deinit(app: *App) void {
@@ -1373,6 +1374,7 @@ test "shows the document, and keys move through it" {
         .path = "src/document/testdata/red-square.pdf",
         .page = 1,
         .dark = false,
+        .palette = .{ .background = .{ 29, 31, 33 }, .foreground = .{ 197, 200, 198 } },
         .watch = false,
         .medium = .shared_memory,
     }, size, null);
@@ -1390,15 +1392,16 @@ test "shows the document, and keys move through it" {
     try std.testing.expect(std.mem.indexOf(u8, text, "red-square.pdf") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "1/1  100%") != null);
 
-    // Dark mode inverts the page; the `i` arrives split from nothing, and
-    // an arrow key split across two inputs is still one key.
+    // An arrow key split across two inputs is still one key. Dark mode
+    // recolors the page using the chosen palette.
     try std.testing.expect(!app.input("\x1b["));
     try std.testing.expect(!app.input("Bi"));
     try app.settle(&emulator.output);
     const dark = try emulator.screenshot(gpa);
     defer gpa.free(dark.pixels);
-    try std.testing.expectEqual([4]u8{ 0, 255, 255, 255 }, dark.pixel(80, 120));
-    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, dark.pixel(300, 40));
+    const red = dark.pixel(80, 120);
+    try std.testing.expect(red[0] > red[1] and red[0] > red[2]);
+    try std.testing.expectEqual([4]u8{ 29, 31, 33, 255 }, dark.pixel(300, 40));
     try std.testing.expect(app.input("q"));
 }
 

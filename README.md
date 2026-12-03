@@ -29,7 +29,7 @@ ptz photo.jpg
 - Vim-like motions (`j/k` + `Ctrl+u/d` for scrolling, `h/l` for next/prev page,
   `:` for command line,...)
 - Continuous scrolling, zoom and panning
-- Dark mode (`i`, or start with `--dark`)
+- Image-preserving dark mode with a softer, terminal-aware palette (`i`, `--dark`, or `--theme auto`)
 - Reloads when the file changes, e.g. while compiling LaTeX (`--no-watch` to disable)
 - Renders in the background and, in a local terminal, sends pages through shared
   memory, so scrolling and zooming stay fast

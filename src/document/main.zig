@@ -54,6 +54,14 @@ pub const Bitmap = struct {
     pixels: []u8,
 };
 
+/// The paper and ink colors for an image-preserving dark render.
+pub const Palette = extern struct {
+    background: [3]u8,
+    foreground: [3]u8,
+
+    pub const soft: Palette = .{ .background = .{ 24, 24, 24 }, .foreground = .{ 204, 204, 204 } };
+};
+
 /// Which part of a page to render: the page is scaled to `page_width` by
 /// `page_height` pixels, and the bitmap receives the pixels starting at
 /// (`x`, `y`). Rendering a page in tiles keeps each bitmap small at high zoom.
@@ -62,6 +70,7 @@ pub const View = struct {
     page_height: u32,
     x: u32,
     y: u32,
+    palette: ?Palette = null,
 };
 
 /// A rectangle in fractions of the rendered page, measured from top left.
@@ -206,7 +215,8 @@ pub const Document = struct {
         return doc.backend.searchPage(page, query, parts);
     }
 
-    /// Renders the selected region on white; pixels outside the page stay white.
+    /// Renders the selected region, optionally recoloring the paper and ink
+    /// while preserving composited images. Pixels outside the page use the paper color.
     pub fn render(doc: *Document, page: u32, view: View, target: Bitmap) Error!void {
         std.debug.assert(view.page_width > 0);
         std.debug.assert(view.page_height > 0);

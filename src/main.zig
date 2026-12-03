@@ -49,10 +49,21 @@ pub fn main(init: std.process.Init) !void {
         .{},
     );
 
+    // Forcing the graphics protocol can be a workaround for terminals that
+    // cannot answer queries. Only ask those terminals for an opted-in theme.
+    input.timeout_ms = 200;
+    const theme = if (options.protocol == .auto or options.dark or options.theme != .light)
+        terminal.theme(&input.interface, stdout) catch terminal.Theme{}
+    else
+        terminal.Theme{};
     app.run(io, init.gpa, .{
         .path = options.path,
         .page = options.page,
-        .dark = options.dark,
+        .dark = options.dark or options.theme == .dark or (options.theme == .auto and theme.dark),
+        .palette = if (theme.palette) |palette| .{
+            .background = palette.background,
+            .foreground = palette.foreground,
+        } else .soft,
         .watch = options.watch,
         .medium = medium,
     }, size, stdout) catch |err| switch (err) {

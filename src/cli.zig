@@ -11,11 +11,13 @@ const argparse = @import("argparse.zig");
 // ====================================================================================================
 
 pub const Protocol = enum { auto, kitty };
+pub const Theme = enum { light, dark, auto };
 
 pub const Options = struct {
     path: []const u8 = ".",
     page: u32 = 1,
     dark: bool = false,
+    theme: Theme = .light,
     watch: bool = true,
     protocol: Protocol = .auto,
 
@@ -23,7 +25,8 @@ pub const Options = struct {
     pub const shorts = .{ .page = 'p', .dark = 'd' };
     pub const help = .{
         .page = "Open at page N",
-        .dark = "Start in dark mode (invert colours)",
+        .dark = "Start in dark mode",
+        .theme = "Starting appearance (light, dark or auto)",
         .watch = "Don't reload when the file changes",
         .protocol = "Image protocol to use",
     };

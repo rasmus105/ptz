@@ -63,6 +63,13 @@ pub const Size = struct {
     cell_height: u16,
 };
 
+pub const Theme = struct {
+    dark: bool = false,
+    palette: ?Colors = null,
+
+    pub const Colors = struct { background: [3]u8, foreground: [3]u8 };
+};
+
 /// Puts stdin in raw mode until `restore`, so key presses and query replies
 /// arrive byte by byte without being echoed, and Ctrl-C, Ctrl-Z and Ctrl-S
 /// arrive as keys instead of signals or flow control.
@@ -271,12 +278,129 @@ pub fn query(input: *std.Io.Reader, output: *std.Io.Writer, comptime request: []
     }
 }
 
+/// Reports the current appearance and a usable dark reading palette if the
+/// terminal supplies one. ANSI black/white approximate the theme on terminals
+/// that expose their palette but omit the default foreground/background.
+pub fn theme(input: *std.Io.Reader, output: *std.Io.Writer) Error!Theme {
+    const reply = try query(input, output, "\x1b[?996n\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]4;0;?\x1b\\\x1b]4;7;?\x1b\\");
+    return parseTheme(reply);
+}
+
+// ====================================================================================================
+// Private Functions
+// ====================================================================================================
+
+fn parseTheme(reply: []const u8) Theme {
+    var scheme: ?bool = null;
+    var foreground: ?[3]u8 = null;
+    var background: ?[3]u8 = null;
+    var black: ?[3]u8 = null;
+    var white: ?[3]u8 = null;
+    var rest = reply;
+    while (rest.len > 0) {
+        const decoded = Key.decode(rest) orelse break;
+        const bytes = rest[0..decoded.len];
+        rest = rest[decoded.len..];
+        if (std.mem.eql(u8, bytes, "\x1b[?997;1n")) {
+            scheme = true;
+        } else if (std.mem.eql(u8, bytes, "\x1b[?997;2n")) {
+            scheme = false;
+        } else if (std.mem.startsWith(u8, bytes, "\x1b]")) {
+            const end = if (std.mem.endsWith(u8, bytes, "\x1b\\")) bytes.len - 2 else if (std.mem.endsWith(u8, bytes, "\x07")) bytes.len - 1 else continue;
+            var fields = std.mem.splitScalar(u8, bytes[2..end], ';');
+            const name = fields.first();
+            if (std.mem.eql(u8, name, "10")) {
+                foreground = parseColor(fields.next() orelse "") orelse foreground;
+            } else if (std.mem.eql(u8, name, "11")) {
+                background = parseColor(fields.next() orelse "") orelse background;
+            } else if (std.mem.eql(u8, name, "4")) {
+                while (fields.next()) |index| {
+                    const color = parseColor(fields.next() orelse break) orelse continue;
+                    if (std.mem.eql(u8, index, "0")) black = color;
+                    if (std.mem.eql(u8, index, "7")) white = color;
+                }
+            }
+        }
+    }
+
+    const dark = scheme orelse if (background) |bg| luminance(bg) < 0.25 else false;
+    if (!dark) return .{};
+    for ([_][2]?[3]u8{ .{ background, foreground }, .{ black, white } }) |pair| {
+        const bg = pair[0] orelse continue;
+        const fg = pair[1] orelse continue;
+        const base = luminance(bg);
+        const contrast = (luminance(fg) + 0.05) / (base + 0.05);
+        // Very bright paper or extreme contrast defeats the purpose of a
+        // reading palette. Respect comfortable terminal colors and otherwise
+        // fall back to ptz's softer defaults.
+        if (base < 0.25 and contrast >= 4.5 and contrast <= 13)
+            return .{ .dark = true, .palette = .{ .background = bg, .foreground = fg } };
+    }
+    return .{ .dark = true };
+}
+
+fn parseColor(text: []const u8) ?[3]u8 {
+    const rgb = std.mem.startsWith(u8, text, "rgb:");
+    const compact = !rgb and text.len > 1 and text[0] == '#' and (text.len - 1) % 3 == 0;
+    if (!rgb and !compact) return null;
+    const digits = if (rgb) 0 else (text.len - 1) / 3;
+    var components = std.mem.splitScalar(u8, if (rgb) text[4..] else "", '/');
+    var color: [3]u8 = undefined;
+    for (&color, 0..) |*component, i| {
+        const hex = if (rgb) components.next() orelse return null else text[1 + i * digits ..][0..digits];
+        if (hex.len == 0 or hex.len > 4) return null;
+        for (hex) |digit| if (!std.ascii.isHex(digit)) return null;
+        const value = std.fmt.parseInt(u16, hex, 16) catch return null;
+        const max = (@as(u32, 1) << @as(u5, @intCast(hex.len * 4))) - 1;
+        component.* = @intCast((@as(u32, value) * 255 + max / 2) / max);
+    }
+    if (rgb and components.next() != null) return null;
+    return color;
+}
+
+fn luminance(color: [3]u8) f64 {
+    var y: f64 = 0;
+    for (color, [_]f64{ 0.2126, 0.7152, 0.0722 }) |channel, weight| {
+        const srgb = @as(f64, @floatFromInt(channel)) / 255;
+        y += weight * if (srgb <= 0.04045) srgb / 12.92 else std.math.pow(f64, (srgb + 0.055) / 1.055, 2.4);
+    }
+    return y;
+}
+
 // ====================================================================================================
 // Tests
 // ====================================================================================================
 
 test {
     _ = Key;
+}
+
+test "theme query uses dark ANSI colors when the default colors are missing" {
+    var input: std.Io.Reader = .fixed("\x1b[?997;1n\x1b]4;0;rgb:1d1d/1f1f/2121\x1b\\\x1b]4;7;rgb:c5/c8/c6\x07\x1b[?62;22c");
+    var buffer: [256]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    const found = try theme(&input, &output);
+    try std.testing.expect(found.dark);
+    try std.testing.expectEqual(Theme.Colors{
+        .background = .{ 29, 31, 33 },
+        .foreground = .{ 197, 200, 198 },
+    }, found.palette.?);
+    try std.testing.expect(std.mem.endsWith(u8, output.buffered(), da1_request));
+}
+
+test "theme prefers suitable default colors and avoids harsh or light palettes" {
+    const dark = "\x1b[?997;1n";
+    const ansi = "\x1b]4;0;#1d1f21;7;#c5c8c6\x1b\\";
+    const exact = "\x1b]10;rgb:d/d/d\x1b\\\x1b]11;rgb:2/2/2\x1b\\";
+    const harsh = "\x1b]10;rgb:f/f/f\x1b\\\x1b]11;rgb:0/0/0\x1b\\";
+    try std.testing.expectEqual(Theme.Colors{
+        .background = .{ 34, 34, 34 },
+        .foreground = .{ 221, 221, 221 },
+    }, parseTheme(exact ++ ansi).palette.?);
+    try std.testing.expect(parseTheme(dark ++ harsh).dark);
+    try std.testing.expectEqual(null, parseTheme(dark ++ harsh).palette);
+    try std.testing.expectEqual([3]u8{ 29, 31, 33 }, parseTheme(dark ++ harsh ++ ansi).palette.?.background);
+    try std.testing.expect(!parseTheme("\x1b[?997;2n" ++ ansi).dark);
 }
 
 test "a full wake pipe preserves signals without blocking or changing errno" {

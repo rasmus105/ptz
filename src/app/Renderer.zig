@@ -69,6 +69,8 @@ pub const Result = union(enum) {
 io: std.Io,
 gpa: std.mem.Allocator,
 medium: graphics.Medium,
+/// Resolved at startup; all dark tiles in this renderer use the same colors.
+palette: document.Palette,
 wake_fd: ?std.posix.fd_t,
 thread: ?std.Thread,
 /// The newest link lookup, or 0 when canceled. Checked between engine calls.
@@ -123,6 +125,7 @@ pub fn init(
     gpa: std.mem.Allocator,
     path: []const u8,
     medium: graphics.Medium,
+    palette: document.Palette,
     wake_fd: ?std.posix.fd_t,
 ) void {
     renderer.* = .{
@@ -130,6 +133,7 @@ pub fn init(
         .gpa = gpa,
         .path = path,
         .medium = medium,
+        .palette = palette,
         .wake_fd = wake_fd,
         .thread = null,
         .link_id = .init(0),
@@ -608,21 +612,13 @@ fn render(renderer: *Renderer, tile: Tile) ?Result {
         .page_height = tile.page_height,
         .x = tile.left(),
         .y = tile.top(),
+        .palette = if (tile.dark) renderer.palette else null,
     }, .{ .width = canvas.width, .height = canvas.height, .pixels = canvas.pixels }) catch {
         canvas.deinit(renderer.gpa);
         return .{ .render_failed = tile };
     };
-    if (tile.dark) invert(canvas.pixels);
     const encoded = canvas.finish(renderer.gpa) catch return .{ .render_failed = tile };
     return .{ .tile = .{ .tile = tile, .encoded = encoded } };
-}
-
-/// Inverts the colour of RGBA pixels, keeping alpha.
-fn invert(pixels: []u8) void {
-    std.debug.assert(pixels.len % 4 == 0);
-    const words: []align(1) u32 = std.mem.bytesAsSlice(u32, pixels);
-    const mask = std.mem.nativeToLittle(u32, 0x00ff_ffff);
-    for (words) |*word| word.* ^= mask;
 }
 
 // ====================================================================================================
@@ -648,7 +644,7 @@ fn expectCollected(renderer: *Renderer, results: *std.ArrayList(Result)) !void {
 test "loads, then renders wanted tiles of the loaded version only" {
     const gpa = std.testing.allocator;
     var renderer: Renderer = undefined;
-    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, null);
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, null);
     defer renderer.deinit();
     var results: std.ArrayList(Result) = .empty;
     defer {
@@ -674,7 +670,7 @@ test "loads, then renders wanted tiles of the loaded version only" {
 test "a finished but uncollected tile is not queued again" {
     const gpa = std.testing.allocator;
     var renderer: Renderer = undefined;
-    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, null);
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, null);
     defer renderer.deinit();
     _ = renderer.step();
     renderer.want(&.{test_tile}, 1);
@@ -692,7 +688,7 @@ test "on its thread, results wake the UI, and deinit stops it while busy" {
         _ = std.c.close(fd);
     };
     var renderer: Renderer = undefined;
-    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, fds[1]);
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, fds[1]);
     defer renderer.deinit();
     try renderer.start();
 
@@ -716,12 +712,6 @@ test "on its thread, results wake the UI, and deinit stops it while busy" {
         tile.row = @intCast(row);
     }
     renderer.want(&tiles, tiles.len);
-}
-
-test "invert keeps alpha" {
-    var pixels = [_]u8{ 255, 0, 10, 200 };
-    invert(&pixels);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 245, 200 }, &pixels);
 }
 
 test "collection during a load does not lose its result" {
@@ -756,7 +746,7 @@ test "collection during a load does not lose its result" {
             .free = DuringLoad.free,
         },
     };
-    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, null);
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, null);
     defer renderer.deinit();
     defer {
         for (context.results.items) |result| result.deinit(gpa);
@@ -776,7 +766,7 @@ test "collection failure preserves the loaded generation for retry" {
     var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     const gpa = failing.allocator();
     var renderer: Renderer = undefined;
-    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, null);
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, null);
     defer renderer.deinit();
     var results: std.ArrayList(Result) = .empty;
     defer {

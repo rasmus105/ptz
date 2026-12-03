@@ -20,6 +20,81 @@ fn pixel(target: document.Bitmap, x: usize, y: usize) [4]u8 {
 // Tests
 // ====================================================================================================
 
+test "dark rendering preserves composited images and bitmap patterns while recoloring text and vector paint" {
+    const gpa = std.testing.allocator;
+    var doc = try document.Document.open(std.testing.io, gpa, "src/document/testdata/dark-mixed.pdf");
+    defer doc.close();
+    const light = try bitmap(200, 100);
+    defer gpa.free(light.pixels);
+    const dark = try bitmap(200, 100);
+    defer gpa.free(dark.pixels);
+    const view: document.View = .{ .page_width = 200, .page_height = 100, .x = 0, .y = 0 };
+    try doc.render(0, view, light);
+    var recolored = view;
+    recolored.palette = .soft;
+    try doc.render(0, recolored, dark);
+
+    try std.testing.expectEqual([4]u8{ 24, 24, 24, 255 }, pixel(dark, 130, 60));
+    try std.testing.expectEqual([4]u8{ 204, 204, 204, 255 }, pixel(dark, 10, 30));
+    const red = pixel(dark, 20, 70);
+    try std.testing.expect(red[0] > red[1] and red[0] > red[2]);
+    // The photograph has a soft mask; even its transparent areas retain the
+    // original composite over white. The image pattern covers a separate region.
+    for (49..90) |y| {
+        for (70..121) |x| try std.testing.expectEqual(pixel(light, x, y), pixel(dark, x, y));
+    }
+    for (10..45) |y| {
+        for (140..185) |x| try std.testing.expectEqual(pixel(light, x, y), pixel(dark, x, y));
+    }
+    try std.testing.expectEqual([4]u8{ 24, 24, 24, 255 }, pixel(dark, 139, 25));
+
+    // Rendering narrower tiles must preserve the same image protection and
+    // recolor pixels consistently, even across the pattern and soft mask.
+    const tile = try bitmap(50, 70);
+    defer gpa.free(tile.pixels);
+    for ([_]u32{ 60, 123, 150 }) |x| {
+        recolored.x = x;
+        recolored.y = 15;
+        try doc.render(0, recolored, tile);
+        for (0..tile.height) |y| {
+            const expected = dark.pixels[((y + 15) * dark.width + x) * 4 ..][0 .. tile.width * 4];
+            try std.testing.expectEqualSlices(u8, expected, tile.pixels[y * tile.width * 4 ..][0 .. tile.width * 4]);
+        }
+    }
+}
+
+test "dark mode preserves standalone images including their alpha composite" {
+    const gpa = std.testing.allocator;
+    var doc = try document.Document.open(std.testing.io, gpa, "src/document/testdata/rgba.png");
+    defer doc.close();
+    const light = try bitmap(31, 29);
+    defer gpa.free(light.pixels);
+    const dark = try bitmap(31, 29);
+    defer gpa.free(dark.pixels);
+    var view: document.View = .{ .page_width = 60, .page_height = 60, .x = 17, .y = 13 };
+    try doc.render(0, view, light);
+    view.palette = .soft;
+    try doc.render(0, view, dark);
+    try std.testing.expectEqualSlices(u8, light.pixels, dark.pixels);
+}
+
+test "dark mode preserves a scan encoded as a monochrome image stencil" {
+    const gpa = std.testing.allocator;
+    var doc = try document.Document.open(std.testing.io, gpa, "src/document/testdata/dark-mixed.pdf");
+    defer doc.close();
+    const light = try bitmap(200, 100);
+    defer gpa.free(light.pixels);
+    const dark = try bitmap(200, 100);
+    defer gpa.free(dark.pixels);
+    var view: document.View = .{ .page_width = 200, .page_height = 100, .x = 0, .y = 0 };
+    try doc.render(1, view, light);
+    // Verify the scan actually rendered both ink and white gaps.
+    try std.testing.expect(pixel(light, 12, 12)[0] != pixel(light, 37, 12)[0]);
+    view.palette = .soft;
+    try doc.render(1, view, dark);
+    try std.testing.expectEqualSlices(u8, light.pixels, dark.pixels);
+}
+
 test "SVG maps an offset viewBox to its viewport and composites transparency" {
     var doc = try document.Document.open(std.testing.io, std.testing.allocator, "src/document/testdata/viewbox.svg");
     defer doc.close();

@@ -217,7 +217,7 @@ pub const Document = struct {
     pub fn render(doc: *Document, page: u32, view: document.View, target: document.Bitmap) document.Error!void {
         engine_lock.lockUncancelable(doc.io);
         defer engine_lock.unlock(doc.io);
-        try check(ptz_mupdf_render(doc.handle, page, view.page_width, view.page_height, view.x, view.y, target.width, target.height, target.pixels.ptr));
+        try check(ptz_mupdf_render(doc.handle, page, view.page_width, view.page_height, view.x, view.y, target.width, target.height, target.pixels.ptr, if (view.palette) |*palette| palette else null));
     }
 };
 
@@ -248,7 +248,7 @@ extern fn ptz_mupdf_page_size(doc: *Handle, page: u32, width: *f32, height: *f32
 extern fn ptz_mupdf_links(doc: *Handle, page: u32, region: *const document.Rect, callback: *const fn (*anyopaque, *const Link) callconv(.c) c_int, context: *anyopaque) Status;
 extern fn ptz_mupdf_outline(doc: *Handle, depth_limit: u32, callback: *const fn (*anyopaque, *const Heading) callconv(.c) c_int, context: *anyopaque, incomplete: *bool) Status;
 extern fn ptz_mupdf_search(doc: *Handle, page: u32, query: [*:0]const u8, parts: [*]document.MatchPart, capacity: usize, count: *usize, truncated: *bool) Status;
-extern fn ptz_mupdf_render(doc: *Handle, page: u32, page_width: u32, page_height: u32, x: u32, y: u32, width: u32, height: u32, pixels: [*]u8) Status;
+extern fn ptz_mupdf_render(doc: *Handle, page: u32, page_width: u32, page_height: u32, x: u32, y: u32, width: u32, height: u32, pixels: [*]u8, palette: ?*const document.Palette) Status;
 
 // ====================================================================================================
 // Tests
@@ -280,7 +280,7 @@ test "decoder allocations obey a total budget and failures leave the engine usab
     try check(ptz_mupdf_open(bytes.ptr, bytes.len, 16 * 1024 * 1024, 0, &handle, &count));
     defer ptz_mupdf_close(handle.?);
     var pixels: [4]u8 = undefined;
-    try check(ptz_mupdf_render(handle.?, 0, 1, 1, 0, 0, 1, 1, &pixels));
+    try check(ptz_mupdf_render(handle.?, 0, 1, 1, 0, 0, 1, 1, &pixels, null));
     try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, pixels);
 }
 
@@ -305,7 +305,7 @@ test "multipage images remain viewable when decoded pages exceed the cache budge
         var height: f32 = undefined;
         try check(ptz_mupdf_page_size(handle.?, page, &width, &height));
         var pixels: [4]u8 = undefined;
-        try check(ptz_mupdf_render(handle.?, page, 1, 1, 0, 0, 1, 1, &pixels));
+        try check(ptz_mupdf_render(handle.?, page, 1, 1, 0, 0, 1, 1, &pixels, null));
         try std.testing.expectEqual(colors[page], pixels);
     }
 }
