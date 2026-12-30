@@ -684,7 +684,7 @@ const Watch = struct {
 
 /// Runs the viewer full screen until quit. Expects raw mode, and that the
 /// terminal supports images.
-pub fn run(io: std.Io, gpa: std.mem.Allocator, options: Options, size: terminal.Size, stdin: *terminal.Input, output: *std.Io.Writer) !void {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, options: Options, size: terminal.Size, initial_input: []const u8, output: *std.Io.Writer) !void {
     var wake_fds: [2]posix.fd_t = undefined;
     if (std.c.pipe(&wake_fds) != 0) return error.Unexpected;
     defer for (wake_fds) |fd| {
@@ -718,17 +718,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, options: Options, size: terminal.
     var read_buffer: [input_len_max]u8 = undefined;
     var opener_ids: [16]posix.pid_t = undefined;
     var openers: std.ArrayList(posix.pid_t) = .initBuffer(&opener_ids);
+    var chunks = std.mem.window(u8, initial_input, input_len_max, input_len_max);
+    while (chunks.next()) |bytes| if (app.input(bytes)) return;
     while (true) {
-        // Startup and resize queries can read past their replies. Handle
-        // those bytes before polling stdin for more.
-        if (stdin.interface.end != 0) {
-            stdin.keepEvents();
-            var chunks = std.mem.window(u8, stdin.interface.buffered(), input_len_max, input_len_max);
-            while (chunks.next()) |bytes| if (app.input(bytes)) return;
-            stdin.interface.seek = 0;
-            stdin.interface.end = 0;
-        }
-        app.expireInput(.now(io, .awake));
         if (app.dirty) try app.draw(output);
         if (app.open_error) |err| return err;
 
@@ -757,9 +749,12 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, options: Options, size: terminal.
         const signals = terminal.takeSignals();
         if (signals.quit) return;
         if (signals.resized) {
+            var stdin: terminal.Input = .init(&read_buffer, 100);
             const resized = terminal.size(&stdin.interface, output) catch app.state.size;
             app.resize(resized);
+            if (app.input(stdin.takeEvents())) return;
         }
+        app.expireInput(.now(io, .awake));
         try app.collect();
         if (app.quit_requested) return;
         // Desktop openers may stay alive until the browser closes.

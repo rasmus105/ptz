@@ -35,17 +35,21 @@ pub fn main(init: std.process.Init) !void {
 
     var input_buffer: [1024]u8 = undefined;
     var input: terminal.Input = .init(&input_buffer, 1000);
+    // Each of the three startup probes needs the whole query buffer, even
+    // when an earlier reply arrived in the middle of a paste.
+    var event_buffer: [3 * input_buffer.len]u8 = undefined;
+    var events: std.ArrayList(u8) = .initBuffer(&event_buffer);
     const size = terminal.size(&input.interface, stdout) catch |err| switch (err) {
         error.NotATerminal => fail("output is not a terminal", .{}),
         else => fail("cannot determine the terminal size: {t}", .{err}),
     };
-    input.keepEvents();
+    events.appendSliceAssumeCapacity(input.takeEvents());
     // Forcing the protocol skips detection, so also the faster medium.
     const detected = if (options.protocol == .auto) graphics.detect(&input.interface, stdout) catch |err| switch (err) {
         error.NoReply => null,
         else => fail("cannot query the terminal: {t}", .{err}),
     } else .direct;
-    input.keepEvents();
+    events.appendSliceAssumeCapacity(input.takeEvents());
     const medium = detected orelse fail(
         "terminal does not support the kitty graphics protocol (use --protocol kitty to try anyway)",
         .{},
@@ -58,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
         terminal.theme(&input.interface, stdout) catch terminal.Theme{}
     else
         terminal.Theme{};
-    input.timeout_ms = 100;
+    events.appendSliceAssumeCapacity(input.takeEvents());
     app.run(io, init.gpa, .{
         .path = options.path,
         .page = options.page,
@@ -69,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
         } else .soft,
         .watch = options.watch,
         .medium = medium,
-    }, size, &input, stdout) catch |err| switch (err) {
+    }, size, events.items, stdout) catch |err| switch (err) {
         error.NoUsableFile => fail("no usable documents or images in {q}", .{options.path}),
         error.CannotReadDirectory => fail("cannot read directory {q}", .{options.path}),
         error.FileNotFound => fail("cannot open {q}: file not found", .{options.path}),

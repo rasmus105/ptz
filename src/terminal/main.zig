@@ -115,9 +115,9 @@ pub const Input = struct {
     }
 
     /// Queries share stdin with keystrokes and asynchronous image replies.
-    /// After each query, keep those events ahead of any read-ahead bytes
-    /// for the next query or the event loop. Each query starts at offset 0.
-    pub fn keepEvents(input: *Input) void {
+    /// Call after each query to recover those events and any read-ahead.
+    /// The returned bytes are valid until the next query.
+    pub fn takeEvents(input: *Input) []const u8 {
         const reader = &input.interface;
         var rest = reader.buffer[0..reader.seek];
         var kept: usize = 0;
@@ -136,8 +136,10 @@ pub const Input = struct {
             rest = rest[decoded.len..];
         }
         std.mem.copyForwards(u8, reader.buffer[kept..], reader.buffered());
-        reader.end = kept + reader.bufferedLen();
+        kept += reader.bufferedLen();
         reader.seek = 0;
+        reader.end = 0;
+        return reader.buffer[0..kept];
     }
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
@@ -420,17 +422,21 @@ test "a query ends at its own DA1 even when later responses arrive in the same r
 
 test "consecutive queries retain interleaved keys, image errors and partial keys" {
     const failure = "\x1b_Gi=99;ENOENT\x1b\\";
-    const data = "\xa91\x1b[6;20;10t2\x1b[?62c" ++ failure ++ "\x1b]11;#111\x07j\x1b[?62c\x1b[";
-    var buffer = data[0..data.len].*;
+    const first = "\xa91\x1b[6;1~\x1b[6;20;10t2\x1b[?62c" ++ failure;
+    const second = "\x1b]11;#111\x07j\x1b[?62c\x1b[";
+    var buffer: [@max(first.len, second.len)]u8 = undefined;
     var input: Input = .init(&buffer, 0);
-    input.interface.end = buffer.len;
     var output_buffer: [256]u8 = undefined;
     var output: std.Io.Writer = .fixed(&output_buffer);
+    @memcpy(buffer[0..first.len], first);
+    input.interface.end = first.len;
     _ = try query(&input.interface, &output, "\x1b[16t");
-    input.keepEvents();
+    try std.testing.expectEqualStrings("\xa91\x1b[6;1~2" ++ failure, input.takeEvents());
+
+    @memcpy(buffer[0..second.len], second);
+    input.interface.end = second.len;
     try std.testing.expect((try theme(&input.interface, &output)).dark);
-    input.keepEvents();
-    try std.testing.expectEqualStrings("\xa912" ++ failure ++ "j\x1b[", input.interface.buffered());
+    try std.testing.expectEqualStrings("j\x1b[", input.takeEvents());
 }
 
 test "theme query uses dark ANSI colors when the default colors are missing" {
