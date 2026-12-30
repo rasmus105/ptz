@@ -55,7 +55,7 @@ pub const LinkResult = struct {
     incomplete: bool,
 };
 
-const Position = struct { anchor: Anchor, pan_x: u32, zoom: f32 };
+const Position = struct { anchor: Anchor, pan_x: u32, zoom: f32, visible_page: u32 };
 
 /// A loaded version of the document.
 pub const Document = struct {
@@ -72,8 +72,8 @@ pub const Document = struct {
 pub const Event = union(enum) {
     key: terminal.Key,
     resize: terminal.Size,
-    /// A document was (re)loaded. Its slices must stay valid until the next
-    /// `document` event. The position is kept, clamped to the document.
+    /// Keep these slices valid through the next `document` update. It uses
+    /// the old geometry to restore the position in the new document.
     document: Document,
     /// The shell owns the outline through the current document generation.
     outline: struct { generation: u32, data: document.Outline },
@@ -251,10 +251,11 @@ pub const State = struct {
                 state.outline = null;
                 state.outline_pending = false;
                 const first_load = state.document.generation == 0;
+                const visible_page = state.firstVisiblePage();
                 state.document = doc;
                 state.geometry = .init(doc.page_sizes, doc.page_offsets, state.size, state.zoom);
                 state.clampPosition();
-                if (doc.page_sizes.len > 0) state.revealAnchor();
+                if (doc.page_sizes.len > 0) state.revealPage(visible_page);
                 if (state.prompt == .contents) {
                     if (first_load) {
                         state.outline_pending = true;
@@ -425,7 +426,7 @@ pub const State = struct {
                 state.pan_x = saved.pan_x;
                 state.zoom = saved.zoom;
                 state.relayout();
-                state.revealAnchor();
+                state.revealPage(saved.visible_page);
             },
             .quit => return .quit,
         }
@@ -454,14 +455,29 @@ pub const State = struct {
         state.panToPage(anchor.page, .always);
     }
 
-    fn revealAnchor(state: *State) void {
-        // The middle of the view may already be on the next page. Keep
-        // the anchored page visible unless only its trailing gap remains.
-        const page = state.anchor.page;
+    /// The top of the view may be in a gap or panned past a narrow page.
+    /// Keep the page the reader actually sees when restoring a position.
+    fn firstVisiblePage(state: *const State) u32 {
         const geometry = state.geometry;
-        const in_gap = page + 1 < geometry.page_sizes.len and
-            geometry.offsetOf(state.anchor) >= geometry.pageTop(page) + geometry.pageHeight(page);
-        state.panToPage(if (in_gap) page + 1 else page, .if_hidden);
+        if (geometry.page_sizes.len == 0) return state.anchor.page;
+        const top = geometry.offsetOf(state.anchor);
+        var page = state.anchor.page;
+        while (page < geometry.page_sizes.len) : (page += 1) {
+            const y = geometry.pageTop(page);
+            if (y >= top + geometry.view_height) break;
+            if (y + geometry.pageHeight(page) <= top) continue;
+            const x = geometry.pageLeft(page, state.pan_x);
+            if (x < geometry.view_width and x + geometry.pageWidth(page) > 0) return page;
+        }
+        return state.anchor.page;
+    }
+
+    fn revealPage(state: *State, page: u32) void {
+        const geometry = state.geometry;
+        const top = geometry.offsetOf(state.anchor);
+        const in_view = page < geometry.page_sizes.len and geometry.pageTop(page) < top + geometry.view_height and
+            geometry.pageTop(page) + geometry.pageHeight(page) > top;
+        state.panToPage(if (in_view) page else state.centrePage(), .if_hidden);
     }
 
     /// Keeps `page` in view horizontally: a narrower page than the last may
@@ -590,7 +606,7 @@ pub const State = struct {
     }
 
     fn position(state: *const State) Position {
-        return .{ .anchor = state.anchor, .pan_x = state.pan_x, .zoom = state.zoom };
+        return .{ .anchor = state.anchor, .pan_x = state.pan_x, .zoom = state.zoom, .visible_page = state.firstVisiblePage() };
     }
 
     fn recordJump(state: *State, origin: Position) void {
@@ -1109,6 +1125,25 @@ test "reloading and restoring a jump keep a narrow page visible" {
     viewer.state.layout(&frame);
     try std.testing.expect(frame.slices().len > 0);
     try std.testing.expectEqual(1, frame.slices()[0].tile.page);
+}
+
+test "jump history and unchanged reloads preserve a pan past a narrow page" {
+    const pages = [_]document.Size{ .{ .width = 50, .height = 40 }, .{ .width = 1000, .height = 1000 } };
+    var viewer = TestViewer{ .state = .init("doc.pdf", test_size, false, 1) };
+    var doc: Document = .{ .generation = 1, .page_sizes = &pages, .page_offsets = &.{ 0, 40 } };
+    _ = viewer.state.update(.{ .document = doc });
+    _ = viewer.feed(":zoom 400\r100");
+    _ = viewer.state.update(.{ .key = .right });
+    const pan = viewer.state.pan_x;
+
+    // Only the second page is visible at this pan, but the viewport
+    // starts at the top of the first page.
+    viewer.state.followPosition(.{ .page = 1, .x = 0, .y = 0.5 });
+    _ = viewer.state.update(.{ .key = .{ .ctrl = 'o' } });
+    try std.testing.expectEqual(pan, viewer.state.pan_x);
+    doc.generation += 1;
+    _ = viewer.state.update(.{ .document = doc });
+    try std.testing.expectEqual(pan, viewer.state.pan_x);
 }
 
 test "reloading keeps the first visible page in view even with the top in a gap" {
