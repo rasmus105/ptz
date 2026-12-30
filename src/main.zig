@@ -39,11 +39,13 @@ pub fn main(init: std.process.Init) !void {
         error.NotATerminal => fail("output is not a terminal", .{}),
         else => fail("cannot determine the terminal size: {t}", .{err}),
     };
+    input.keepEvents();
     // Forcing the protocol skips detection, so also the faster medium.
     const detected = if (options.protocol == .auto) graphics.detect(&input.interface, stdout) catch |err| switch (err) {
         error.NoReply => null,
         else => fail("cannot query the terminal: {t}", .{err}),
     } else .direct;
+    input.keepEvents();
     const medium = detected orelse fail(
         "terminal does not support the kitty graphics protocol (use --protocol kitty to try anyway)",
         .{},
@@ -56,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
         terminal.theme(&input.interface, stdout) catch terminal.Theme{}
     else
         terminal.Theme{};
+    input.timeout_ms = 100;
     app.run(io, init.gpa, .{
         .path = options.path,
         .page = options.page,
@@ -66,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
         } else .soft,
         .watch = options.watch,
         .medium = medium,
-    }, size, stdout) catch |err| switch (err) {
+    }, size, &input, stdout) catch |err| switch (err) {
         error.NoUsableFile => fail("no usable documents or images in {q}", .{options.path}),
         error.CannotReadDirectory => fail("cannot read directory {q}", .{options.path}),
         error.FileNotFound => fail("cannot open {q}: file not found", .{options.path}),

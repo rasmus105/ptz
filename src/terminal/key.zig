@@ -66,6 +66,7 @@ pub const Key = union(enum) {
         // SS3 sequences (`ESC O A`) are what arrow keys send in application mode.
         if (bytes[1] == 'O') {
             if (bytes.len < 3) return null;
+            if (bytes[2] < 0x20 or bytes[2] > 0x7e) return .{ .key = .unknown, .len = 2 };
             return .{ .key = finalKey(bytes[2], 0), .len = 3 };
         }
         // OSC, DCS and APC strings, e.g. stray replies to queries, run to
@@ -84,38 +85,43 @@ pub const Key = union(enum) {
         // CSI: parameters and intermediates, then a final byte in 0x40...0x7e.
         var end: u32 = 2;
         while (end < bytes.len) : (end += 1) {
-            if (bytes[end] >= 0x40 and bytes[end] <= 0x7e) break;
+            // A new escape, control key or UTF-8 character interrupts a
+            // truncated sequence. Leave it for the next decode.
+            if (bytes[end] < 0x20 or bytes[end] > 0x7e) return .{ .key = .unknown, .len = end };
+            if (bytes[end] >= 0x40) break;
         } else return null;
-        const params = bytes[2..end];
-        if (bytes[end] == 'u') {
-            var fields = std.mem.splitScalar(u8, params, ';');
-            var code_field = std.mem.splitScalar(u8, fields.first(), ':');
+
+        // Kitty also reports press, repeat and release on legacy CSI keys
+        // such as arrows and Page Down, using the same modifier field.
+        var fields = std.mem.splitScalar(u8, bytes[2..end], ';');
+        const first = fields.first();
+        var mod_field = std.mem.splitScalar(u8, fields.next() orelse "", ':');
+        const mod_text = mod_field.first();
+        const event = mod_field.next() orelse "1";
+        const key: Key = blk: {
+            if (mod_field.next() != null or fields.next() != null) break :blk .unknown;
+            if (std.mem.eql(u8, event, "3")) break :blk .release;
+            if (!(std.mem.eql(u8, event, "1") or std.mem.eql(u8, event, "2"))) break :blk .unknown;
+            if (bytes[end] != 'u') break :blk finalKey(bytes[end], std.fmt.parseInt(u8, first, 10) catch 0);
+
+            // CSI-u distinguishes Ctrl-I from Tab. Disregard lock keys
+            // when matching shortcuts.
+            var code_field = std.mem.splitScalar(u8, first, ':');
             const code = std.fmt.parseInt(u8, code_field.first(), 10) catch 0;
-            var mod_field = std.mem.splitScalar(u8, fields.next() orelse "", ':');
-            const mod_text = mod_field.first();
             const mods = if (mod_text.len == 0) 1 else std.fmt.parseInt(u8, mod_text, 10) catch 0;
-            const event = mod_field.next() orelse "1";
-            // CSI-u distinguishes Ctrl-I from Tab. Ignore releases and
-            // disregard lock keys when matching shortcuts.
-            const key: Key = blk: {
-                if (mods == 0 or mod_field.next() != null or fields.next() != null) break :blk .unknown;
-                if (std.mem.eql(u8, event, "3")) break :blk .release;
-                if (!(std.mem.eql(u8, event, "1") or std.mem.eql(u8, event, "2"))) break :blk .unknown;
-                const modifiers = (mods - 1) & 63;
-                if (modifiers == 4 and code >= 'a' and code <= 'z') break :blk .{ .ctrl = code };
-                if (modifiers != 0) break :blk .unknown;
-                break :blk switch (code) {
-                    9 => .tab,
-                    13 => .enter,
-                    27 => .escape,
-                    127 => .backspace,
-                    else => .unknown,
-                };
+            if (mods == 0) break :blk .unknown;
+            const modifiers = (mods - 1) & 63;
+            if (modifiers == 4 and code >= 'a' and code <= 'z') break :blk .{ .ctrl = code };
+            if (modifiers != 0) break :blk .unknown;
+            break :blk switch (code) {
+                9 => .tab,
+                13 => .enter,
+                27 => .escape,
+                127 => .backspace,
+                else => .unknown,
             };
-            return .{ .key = key, .len = end + 1 };
-        }
-        const first = std.fmt.parseInt(u8, params[0 .. std.mem.indexOfScalar(u8, params, ';') orelse params.len], 10) catch 0;
-        return .{ .key = finalKey(bytes[end], first), .len = end + 1 };
+        };
+        return .{ .key = key, .len = end + 1 };
     }
 
     /// Maps a CSI or SS3 final byte, with the first parameter for `~` keys.
@@ -190,4 +196,16 @@ test "a sequence cut off at the end waits for the rest" {
 
 test "CSI-u distinguishes the Ctrl-I press and release from legacy Tab" {
     try expectKeys("\x1b[105;5u\x1b[105;5:3u\tj", &.{ .{ .ctrl = 'i' }, .release, .tab, .{ .char = 'j' } });
+}
+
+test "navigation keys act on press and repeat but not release" {
+    try expectKeys("\x1b[1;1B\x1b[1;1:2B\x1b[1;1:3B\x1b[6;1~\x1b[6;1:3~", &.{
+        .down, .down, .release, .page_down, .release,
+    });
+}
+
+test "interrupted navigation sequences preserve control keys and following sequences" {
+    try expectKeys("\x1b[1;\x03\x1bO\x1b[B\x1b[\xc3\xa9", &.{
+        .unknown, .{ .ctrl = 'c' }, .unknown, .down, .unknown, .{ .char = 0xe9 },
+    });
 }

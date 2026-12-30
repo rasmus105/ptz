@@ -114,6 +114,32 @@ pub const Input = struct {
         };
     }
 
+    /// Queries share stdin with keystrokes and asynchronous image replies.
+    /// After each query, keep those events ahead of any read-ahead bytes
+    /// for the next query or the event loop. Each query starts at offset 0.
+    pub fn keepEvents(input: *Input) void {
+        const reader = &input.interface;
+        var rest = reader.buffer[0..reader.seek];
+        var kept: usize = 0;
+        while (rest.len > 0) {
+            const decoded = Key.decode(rest) orelse break;
+            const bytes = rest[0..decoded.len];
+            // A leading fragment can complete a key already held by the app.
+            // Remove only responses to our own terminal queries.
+            if (!(std.mem.startsWith(u8, bytes, "\x1b[?") or
+                std.mem.startsWith(u8, bytes, "\x1b]") or
+                (std.mem.startsWith(u8, bytes, "\x1b[6;") and bytes[bytes.len - 1] == 't')))
+            {
+                std.mem.copyForwards(u8, reader.buffer[kept..], bytes);
+                kept += bytes.len;
+            }
+            rest = rest[decoded.len..];
+        }
+        std.mem.copyForwards(u8, reader.buffer[kept..], reader.buffered());
+        reader.end = kept + reader.bufferedLen();
+        reader.seek = 0;
+    }
+
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const input: *Input = @alignCast(@fieldParentPtr("interface", r));
         var fds = [_]posix.pollfd{.{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 }};
@@ -239,14 +265,20 @@ pub fn size(input: *std.Io.Reader, output: *std.Io.Writer) Error!Size {
     };
 
     // The reply is `ESC [ 6 ; height ; width t`.
-    const reply = try query(input, output, "\x1b[16t");
-    const start = std.mem.indexOf(u8, reply, "\x1b[6;") orelse return error.UnknownCellSize;
-    const end = std.mem.indexOfScalarPos(u8, reply, start, 't') orelse return error.UnknownCellSize;
-    var fields = std.mem.splitScalar(u8, reply[start + 4 .. end], ';');
-    const height = std.fmt.parseInt(u16, fields.next() orelse "", 10) catch return error.UnknownCellSize;
-    const width = std.fmt.parseInt(u16, fields.next() orelse "", 10) catch return error.UnknownCellSize;
-    if (width == 0 or height == 0) return error.UnknownCellSize;
-    return .{ .cols = ws.col, .rows = ws.row, .cell_width = width, .cell_height = height };
+    var rest = try query(input, output, "\x1b[16t");
+    while (rest.len > 0) {
+        const decoded = Key.decode(rest) orelse break;
+        const bytes = rest[0..decoded.len];
+        rest = rest[decoded.len..];
+        // A modified Page Down key starts with the same CSI parameters.
+        if (!std.mem.startsWith(u8, bytes, "\x1b[6;") or bytes[bytes.len - 1] != 't') continue;
+        var fields = std.mem.splitScalar(u8, bytes[4 .. bytes.len - 1], ';');
+        const height = std.fmt.parseInt(u16, fields.next() orelse "", 10) catch continue;
+        const width = std.fmt.parseInt(u16, fields.next() orelse "", 10) catch continue;
+        if (width == 0 or height == 0 or fields.next() != null) continue;
+        return .{ .cols = ws.col, .rows = ws.row, .cell_width = width, .cell_height = height };
+    }
+    return error.UnknownCellSize;
 }
 
 /// Sends `request` and returns everything the terminal replied, up to and
@@ -260,14 +292,15 @@ pub fn query(input: *std.Io.Reader, output: *std.Io.Writer, comptime request: []
     while (true) {
         const received = input.buffered();
         // DA1 reply: `ESC [ ? <digits and semicolons> c`.
-        if (std.mem.lastIndexOf(u8, received, "\x1b[?")) |start| {
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, received, pos, "\x1b[?")) |start| {
             const params = received[start + 3 ..];
-            if (std.mem.indexOfNone(u8, params, "0123456789;")) |i| {
-                if (params[i] == 'c') {
-                    const reply = received[0 .. start + 3 + i + 1];
-                    input.toss(reply.len);
-                    return reply;
-                }
+            const i = std.mem.indexOfNone(u8, params, "0123456789;") orelse break;
+            pos = start + 3 + i;
+            if (params[i] == 'c') {
+                const reply = received[0 .. pos + 1];
+                input.toss(reply.len);
+                return reply;
             }
         }
         if (received.len == input.buffer.len) return error.ReplyTooLong;
@@ -373,6 +406,31 @@ fn luminance(color: [3]u8) f64 {
 
 test {
     _ = Key;
+}
+
+test "a query ends at its own DA1 even when later responses arrive in the same read" {
+    const first = "\x1b[?997;1n\x1b[?62;22c";
+    const rest = "j\x1b[?997;2n\x1b[?62;22c";
+    var input: std.Io.Reader = .fixed(first ++ rest);
+    var buffer: [256]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    try std.testing.expectEqualStrings(first, try query(&input, &output, "\x1b[?996n"));
+    try std.testing.expectEqualStrings(rest, input.buffered());
+}
+
+test "consecutive queries retain interleaved keys, image errors and partial keys" {
+    const failure = "\x1b_Gi=99;ENOENT\x1b\\";
+    const data = "\xa91\x1b[6;20;10t2\x1b[?62c" ++ failure ++ "\x1b]11;#111\x07j\x1b[?62c\x1b[";
+    var buffer = data[0..data.len].*;
+    var input: Input = .init(&buffer, 0);
+    input.interface.end = buffer.len;
+    var output_buffer: [256]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&output_buffer);
+    _ = try query(&input.interface, &output, "\x1b[16t");
+    input.keepEvents();
+    try std.testing.expect((try theme(&input.interface, &output)).dark);
+    input.keepEvents();
+    try std.testing.expectEqualStrings("\xa912" ++ failure ++ "j\x1b[", input.interface.buffered());
 }
 
 test "theme query uses dark ANSI colors when the default colors are missing" {
