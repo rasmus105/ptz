@@ -1636,14 +1636,16 @@ test "images render in the terminal, survive failed reloads, and reload across f
     const zoomed = try emulator.screenshot(gpa);
     defer gpa.free(zoomed.pixels);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "image", .data = @embedFile("../document/testdata/red-square.png")[0..40] });
-    app.renderer.reload();
-    try app.settle(&emulator.output);
-    try std.testing.expectEqual(generation, app.state.document.generation);
-    try std.testing.expectEqual(null, app.open_error);
-    const unchanged = try emulator.screenshot(gpa);
-    defer gpa.free(unchanged.pixels);
-    try std.testing.expectEqualSlices(u8, zoomed.pixels, unchanged.pixels);
+    for ([_][]const u8{ "", @embedFile("../document/testdata/red-square.png")[0..40] }) |partial| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "image", .data = partial });
+        app.renderer.reload();
+        try app.settle(&emulator.output);
+        try std.testing.expectEqual(generation, app.state.document.generation);
+        try std.testing.expectEqual(null, app.open_error);
+        const unchanged = try emulator.screenshot(gpa);
+        defer gpa.free(unchanged.pixels);
+        try std.testing.expectEqualSlices(u8, zoomed.pixels, unchanged.pixels);
+    }
 
     // Failed loads leave the previous image available even for uncached tiles.
     try std.testing.expect(!app.input("=igg"));

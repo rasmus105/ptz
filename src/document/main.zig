@@ -13,7 +13,7 @@ const mupdf = @import("mupdf.zig");
 // Constants
 // ====================================================================================================
 
-/// Larger files are refused rather than read into memory.
+/// Files at or above this limit are refused before allocating the snapshot.
 const file_size_max = 1024 * 1024 * 1024;
 
 /// Page sizes stay within this range of points. Oversized rasters are
@@ -143,44 +143,32 @@ pub const Document = struct {
     }
 
     pub fn openSnapshot(io: std.Io, gpa: std.mem.Allocator, path: []const u8, mode: OpenMode) Error!Document {
-        const file = if (mode != .initial) blk: {
-            // A directory entry may be replaced after enumeration. Open without
-            // waiting on FIFOs and verify the opened descriptor before reading.
-            const name = std.posix.toPosixPath(path) catch return error.FileNotFound;
-            const fd = std.c.open(&name, .{ .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
-            if (fd < 0) return switch (std.posix.errno(fd)) {
-                .NOENT, .NOTDIR => error.FileNotFound,
-                .ACCES, .PERM => error.AccessDenied,
-                else => error.Unexpected,
-            };
-            break :blk std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
-        } else std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false }) catch |err| return switch (err) {
-            error.FileNotFound => error.FileNotFound,
-            error.IsDir => error.IsDir,
-            error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+        // A path may be replaced after enumeration or a directory check.
+        // Never block the worker opening a FIFO: quitting joins that worker.
+        const name = std.posix.toPosixPath(path) catch return error.FileNotFound;
+        const fd = std.c.open(&name, .{ .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+        if (fd < 0) return switch (std.posix.errno(fd)) {
+            .NOENT, .NOTDIR => error.FileNotFound,
+            .ACCES, .PERM => error.AccessDenied,
             else => error.Unexpected,
         };
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
         defer file.close(io);
         // Record the descriptor metadata before reading the snapshot so the
         // watcher can detect a write or replacement during the load.
-        const stat = file.stat(io) catch null;
-        if (mode != .initial) {
-            const metadata = stat orelse return error.Unexpected;
-            if (metadata.kind == .directory) return error.IsDir;
-            if (metadata.kind != .file or (mode == .browse and metadata.size == 0)) return error.InvalidFormat;
-            if (metadata.size >= file_size_max) return error.FileTooBig;
-        }
-        var reader = file.reader(io, &.{});
-        const bytes = reader.interface.allocRemaining(gpa, .limited(file_size_max)) catch |err| return switch (err) {
-            error.StreamTooLong => error.FileTooBig,
-            error.OutOfMemory => error.OutOfMemory,
-            error.ReadFailed => error.Unexpected,
-        };
+        const stat = file.stat(io) catch return error.Unexpected;
+        if (stat.kind == .directory) return error.IsDir;
+        if (stat.kind != .file or (mode != .initial and stat.size == 0)) return error.InvalidFormat;
+        if (stat.size >= file_size_max) return error.FileTooBig;
+
+        const bytes = try gpa.alloc(u8, stat.size);
         errdefer gpa.free(bytes);
+        const read = file.readPositionalAll(io, bytes, 0) catch return error.Unexpected;
+        if (read != bytes.len) return error.InvalidFormat;
 
         var backend = try mupdf.Document.open(io, bytes, mode);
         errdefer backend.close();
-        if (mode == .browse and backend.pageCount() == 0) return error.InvalidFormat;
+        if (mode != .initial and backend.pageCount() == 0) return error.InvalidFormat;
         return .{ .gpa = gpa, .bytes = bytes, .stat = stat, .backend = backend };
     }
 
@@ -308,6 +296,20 @@ test "open reports why a file cannot be loaded" {
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.FileNotFound, Document.open(std.testing.io, gpa, "src/document/testdata/missing.pdf"));
     try std.testing.expectError(error.InvalidFormat, Document.open(std.testing.io, gpa, "build.zig"));
+}
+
+test "oversized files are rejected before allocating even on explicit open" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "large", .{});
+    defer file.close(io);
+    try file.setLength(io, file_size_max);
+    const path = try tmp.dir.realPathFileAlloc(io, "large", gpa);
+    defer gpa.free(path);
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expectError(error.FileTooBig, Document.open(io, failing.allocator(), path));
 }
 
 test "images decode by content, composite alpha on white, and validate page indices" {

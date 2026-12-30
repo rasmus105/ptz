@@ -64,6 +64,7 @@ struct ptz_document {
     uint64_t clock;
     LoadedPage pages[LOADED_PAGES_MAX];
     TextPage texts[LOADED_PAGES_MAX];
+    fz_rect *image_bounds;
     bool maybe_raster, raster;
 };
 
@@ -277,6 +278,7 @@ void ptz_mupdf_close(ptz_document *doc)
     if (!doc) return;
     if (doc->ctx) {
         drop_pages(doc);
+        fz_free(doc->ctx, doc->image_bounds);
         fz_drop_document(doc->ctx, doc->handle);
         fz_drop_context(doc->ctx);
     }
@@ -360,15 +362,19 @@ ptz_status ptz_mupdf_open(const unsigned char *bytes, size_t length, size_t budg
                 validator = fz_new_device_of_size(ctx, sizeof(ValidationDevice));
                 ((ValidationDevice *)validator)->scaled_jpeg = scaled_jpeg;
                 validator->fill_image = validate_image;
-                for (int page = 0; page < doc->page_count; page++) {
+                /* Loading a TIFF or PNM page decodes all its pixels. Save its
+                 * bounds for layout and finish with the first page resident,
+                 * keeping only one decoded page during validation. */
+                if (doc->page_count > 1)
+                    doc->image_bounds = fz_malloc_array(ctx, doc->page_count, fz_rect);
+                for (int page = doc->page_count - 1; page >= 0; page--) {
                     LoadedPage *loaded = load_page(doc, page);
+                    if (doc->image_bounds) doc->image_bounds[page] = loaded->bounds;
                     fz_cookie cookie = {0};
                     fz_run_page(ctx, loaded->page, validator, fz_identity, &cookie);
                     if (cookie.errors || cookie.incomplete)
                         fz_throw(ctx, FZ_ERROR_FORMAT, "cannot decode image completely");
-                    /* A JPEG's first tiles can reuse its validated image. Keep
-                     * multipage validation bounded to a single decoded page. */
-                    if (!scaled_jpeg) drop_pages(doc);
+                    if (page != 0) drop_pages(doc);
                 }
                 fz_close_device(ctx, validator);
                 /* PNG and JPEG decoders can repair truncated pixels with only
@@ -397,6 +403,7 @@ ptz_status ptz_mupdf_open(const unsigned char *bytes, size_t length, size_t budg
 /* Get PDF geometry without loading the target page's links and annotations. */
 static fz_rect page_bounds(ptz_document *doc, int page)
 {
+    if (doc->image_bounds) return doc->image_bounds[page];
     fz_context *ctx = doc->ctx;
     pdf_document *pdf = pdf_specifics(ctx, doc->handle);
     if (!pdf) return load_page(doc, page)->bounds;
