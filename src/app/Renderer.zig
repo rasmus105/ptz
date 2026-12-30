@@ -89,13 +89,15 @@ link_request: ?viewer.LinkRequest,
 search_scan: ?Search.Scan = null,
 search_viewport: ?search.Viewport = null,
 searching_page: ?struct { id: u64, page: u32 } = null,
-/// Tiles to render, most urgent first. Replaced as a whole by `want`.
+/// Pop the most urgent tile from the end without shifting the rest under lock.
 wanted: [viewer.tiles_max]Tile,
 wanted_len: u32,
 wanted_visible_len: u32 = 0,
 /// The tile being rendered, which `want` must not queue again.
 rendering: ?Tile,
 results: std.ArrayList(Result),
+/// Pause the worker until collect drains a full queue or reports the error.
+result_oom: bool = false,
 stopping: bool,
 
 // Only used by whoever runs `step`:
@@ -245,13 +247,14 @@ pub fn wantSearchPages(renderer: *Renderer, viewport: search.Viewport) void {
     renderer.mutex.lockUncancelable(renderer.io);
     defer renderer.mutex.unlock(renderer.io);
     var pending: search.Viewport = .{ .query = viewport.query, .pages = undefined, .len = 0 };
-    pages: for (viewport.pages[0..viewport.len]) |page| {
+    var pages = std.mem.reverseIterator(viewport.pages[0..viewport.len]);
+    next: while (pages.next()) |page| {
         if (renderer.searching_page) |running|
             if (running.id == viewport.query.id and running.page == page) continue;
         for (renderer.results.items) |result| {
             if (result == .search) if (result.search.page) |done| {
                 if (done.query_id == viewport.query.id and done.generation == viewport.query.generation and done.number == page)
-                    continue :pages;
+                    continue :next;
             };
         }
         pending.pages[pending.len] = page;
@@ -269,7 +272,8 @@ pub fn want(renderer: *Renderer, tiles: []const Tile, visible_len: usize) void {
     defer renderer.mutex.unlock(renderer.io);
     renderer.wanted_len = 0;
     renderer.wanted_visible_len = 0;
-    next: for (tiles, 0..) |tile, i| {
+    var requested = std.mem.reverseIterator(tiles);
+    next: while (requested.next()) |tile| {
         if (renderer.rendering != null and std.meta.eql(renderer.rendering.?, tile)) continue;
         for (renderer.results.items) |result| switch (result) {
             .tile => |done| if (std.meta.eql(done.tile, tile)) continue :next,
@@ -278,9 +282,9 @@ pub fn want(renderer: *Renderer, tiles: []const Tile, visible_len: usize) void {
         };
         renderer.wanted[renderer.wanted_len] = tile;
         renderer.wanted_len += 1;
-        if (i < visible_len) renderer.wanted_visible_len += 1;
+        if (requested.index < visible_len) renderer.wanted_visible_len += 1;
     }
-    renderer.condition.signal(renderer.io);
+    if (renderer.wanted_len > 0) renderer.condition.signal(renderer.io);
 }
 
 /// Moves finished results into `results`, which must be empty and use the
@@ -290,6 +294,11 @@ pub fn collect(renderer: *Renderer, results: *std.ArrayList(Result)) std.mem.All
     std.debug.assert(results.items.len == 0);
     renderer.mutex.lockUncancelable(renderer.io);
     defer renderer.mutex.unlock(renderer.io);
+    if (renderer.result_oom) {
+        renderer.result_oom = false;
+        renderer.condition.signal(renderer.io);
+        if (renderer.results.items.len == 0) return error.OutOfMemory;
+    }
     // Keep the worker's reserved slot even if collection happens during a load.
     try results.appendSlice(renderer.gpa, renderer.results.items);
     renderer.results.clearRetainingCapacity();
@@ -300,9 +309,7 @@ pub fn collect(renderer: *Renderer, results: *std.ArrayList(Result)) std.mem.All
 pub fn idle(renderer: *Renderer) bool {
     renderer.mutex.lockUncancelable(renderer.io);
     defer renderer.mutex.unlock(renderer.io);
-    return !renderer.reload_requested and renderer.file_move == null and !renderer.loading and
-        renderer.outline_request == null and renderer.link_request == null and renderer.wanted_len == 0 and
-        renderer.search_scan == null and renderer.search_viewport == null and
+    return !renderer.hasWork() and !renderer.loading and !renderer.result_oom and
         renderer.rendering == null and renderer.results.items.len == 0;
 }
 
@@ -310,11 +317,17 @@ pub fn idle(renderer: *Renderer) bool {
 /// Returns false if there was nothing to do.
 pub fn step(renderer: *Renderer) bool {
     renderer.mutex.lockUncancelable(renderer.io);
+    if (renderer.result_oom or !renderer.hasWork()) {
+        renderer.mutex.unlock(renderer.io);
+        return false;
+    }
     // Make room for the result first: dropping a load's result would leave
     // the UI waiting for a generation it never hears about.
     renderer.results.ensureUnusedCapacity(renderer.gpa, 1) catch {
+        renderer.result_oom = true;
         renderer.mutex.unlock(renderer.io);
-        return false;
+        if (renderer.wake_fd) |fd| _ = std.c.write(fd, "t", 1);
+        return true;
     };
     const reload_requested = renderer.reload_requested and
         (renderer.reload_path == null or std.mem.eql(u8, renderer.path, renderer.reload_path.?));
@@ -337,18 +350,18 @@ pub fn step(renderer: *Renderer) bool {
     } else if (can_search) {
         if (renderer.search_viewport) |*viewport| {
             query = viewport.query;
-            page = viewport.pages[0];
-            std.mem.copyForwards(u32, viewport.pages[0 .. viewport.len - 1], viewport.pages[1..viewport.len]);
             viewport.len -= 1;
+            page = viewport.pages[viewport.len];
+            // Navigation scans can be canceled or skip a page without
+            // returning its matches. Only coalesce viewport requests.
+            renderer.searching_page = .{ .id = viewport.query.id, .page = page };
             if (viewport.len == 0) renderer.search_viewport = null;
         }
     }
-    if (query) |current| renderer.searching_page = .{ .id = current.id, .page = page };
     renderer.loading = looking_up or link_request != null or query != null;
     if (!renderer.loading and renderer.wanted_len > 0) {
-        renderer.rendering = renderer.wanted[0];
-        std.mem.copyForwards(Tile, renderer.wanted[0 .. renderer.wanted_len - 1], renderer.wanted[1..renderer.wanted_len]);
         renderer.wanted_len -= 1;
+        renderer.rendering = renderer.wanted[renderer.wanted_len];
         renderer.wanted_visible_len -|= 1;
     }
     const tile = renderer.rendering;
@@ -398,13 +411,17 @@ pub fn step(renderer: *Renderer) bool {
 // Private Functions
 // ====================================================================================================
 
+/// Called only with the mutex held.
+fn hasWork(renderer: *const Renderer) bool {
+    return renderer.reload_requested or renderer.file_move != null or renderer.outline_request != null or
+        renderer.link_request != null or renderer.wanted_len > 0 or
+        renderer.search_scan != null or renderer.search_viewport != null;
+}
+
 fn run(renderer: *Renderer) void {
     while (true) {
         renderer.mutex.lockUncancelable(renderer.io);
-        while (!renderer.stopping and !renderer.reload_requested and renderer.file_move == null and renderer.outline_request == null and
-            renderer.link_request == null and renderer.wanted_len == 0 and
-            renderer.search_scan == null and renderer.search_viewport == null)
-        {
+        while (!renderer.stopping and (renderer.result_oom or !renderer.hasWork())) {
             renderer.condition.waitUncancelable(renderer.io, &renderer.mutex);
         }
         const stopping = renderer.stopping;
@@ -680,6 +697,46 @@ test "a finished but uncollected tile is not queued again" {
     try std.testing.expect(!renderer.step());
 }
 
+test "replacing requests preserves visible tile priority through search and prefetch" {
+    const gpa = std.testing.allocator;
+    var renderer: Renderer = undefined;
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, null);
+    defer renderer.deinit();
+    try std.testing.expect(renderer.step());
+    var results: std.ArrayList(Result) = .empty;
+    defer {
+        for (results.items) |result| result.deinit(gpa);
+        results.deinit(gpa);
+    }
+    try renderer.collect(&results);
+    var next = test_tile;
+    next.dark = !test_tile.dark;
+    var prefetch = test_tile;
+    prefetch.page_height *= 2;
+    const tiles = [_]Tile{ test_tile, next, prefetch };
+    renderer.want(&tiles, 2);
+    try std.testing.expect(renderer.step());
+    renderer.want(&tiles, 2);
+    var query: search.Query = .{ .id = 1, .generation = 1, .len = 1, .bytes = @splat(0) };
+    query.bytes[0] = 'x';
+    renderer.findText(.{
+        .id = 1,
+        .query = query,
+        .page = 0,
+        .y = 0,
+        .after = null,
+        .backward = false,
+        .count = 1,
+    });
+    while (renderer.step()) {}
+    try expectCollected(&renderer, &results);
+    try std.testing.expectEqual(4, results.items.len);
+    try std.testing.expectEqual(test_tile, results.items[0].tile.tile);
+    try std.testing.expectEqual(next, results.items[1].tile.tile);
+    try std.testing.expect(results.items[2] == .search);
+    try std.testing.expectEqual(prefetch, results.items[3].tile.tile);
+}
+
 test "on its thread, results wake the UI, and deinit stops it while busy" {
     const gpa = std.testing.allocator;
     var fds: [2]std.posix.fd_t = undefined;
@@ -760,6 +817,33 @@ test "collection during a load does not lose its result" {
     try std.testing.expectEqual(1, context.results.items[0].opened.generation);
     try std.testing.expectEqual(1, context.results.items[0].opened.page_sizes.len);
     try std.testing.expect(!renderer.step());
+}
+
+test "failure to reserve a result wakes the UI and pauses work until collection" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    const gpa = failing.allocator();
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.pipe(&fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    var renderer: Renderer = undefined;
+    renderer.init(std.testing.io, gpa, "src/document/testdata/red-square.pdf", .direct, .soft, fds[1]);
+    defer renderer.deinit();
+    var results: std.ArrayList(Result) = .empty;
+    defer {
+        for (results.items) |result| result.deinit(gpa);
+        results.deinit(gpa);
+    }
+    try std.testing.expect(renderer.step());
+    var poll_fds = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(1, try std.posix.poll(&poll_fds, 0));
+    try std.testing.expect(!renderer.step());
+    try std.testing.expectError(error.OutOfMemory, renderer.collect(&results));
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(renderer.step());
+    try renderer.collect(&results);
+    try std.testing.expectEqual(1, results.items[0].opened.generation);
 }
 
 test "collection failure preserves the loaded generation for retry" {
