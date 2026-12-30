@@ -63,16 +63,16 @@ pub const Canvas = struct {
         shared_memory: shm.Object,
     },
 
+    /// A successful probe doesn't guarantee room for every tile. Fall back
+    /// to a direct upload while the shared memory pool is full.
     pub fn init(gpa: std.mem.Allocator, medium: Medium, width: u32, height: u32) !Canvas {
         std.debug.assert(width > 0 and height > 0);
         const len = @as(usize, width) * height * 4;
-        return switch (medium) {
-            .direct => .{ .width = width, .height = height, .pixels = try gpa.alloc(u8, len), .target = .direct },
-            .shared_memory => blk: {
-                const object = try shm.Object.create(len);
-                break :blk .{ .width = width, .height = height, .pixels = object.memory, .target = .{ .shared_memory = object } };
-            },
-        };
+        if (medium == .shared_memory) {
+            const shared = shm.Object.create(len) catch null;
+            if (shared) |object| return .{ .width = width, .height = height, .pixels = object.memory, .target = .{ .shared_memory = object } };
+        }
+        return .{ .width = width, .height = height, .pixels = try gpa.alloc(u8, len), .target = .direct };
     }
 
     /// Abandons the canvas.

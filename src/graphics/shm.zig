@@ -5,6 +5,9 @@
 // std
 const std = @import("std");
 
+// packages
+const builtin = @import("builtin");
+
 // aliases
 const posix = std.posix;
 
@@ -70,7 +73,13 @@ pub const Object = struct {
         defer _ = std.c.close(fd);
         errdefer name.unlink();
 
-        if (std.c.ftruncate(fd, @intCast(len)) != 0) return error.SharedMemoryUnavailable;
+        // On Linux ftruncate leaves a sparse tmpfs file. If /dev/shm fills
+        // up, writing pixels into the mapping would then raise SIGBUS.
+        const allocated = if (builtin.os.tag == .linux)
+            std.c.fallocate(fd, 0, 0, @intCast(len))
+        else
+            std.c.ftruncate(fd, @intCast(len));
+        if (allocated != 0) return error.SharedMemoryUnavailable;
         const memory = posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch
             return error.SharedMemoryUnavailable;
         return .{ .name = name, .memory = memory };
@@ -96,4 +105,18 @@ test "an object left behind under the same name is replaced" {
     defer second.unmap();
     try std.testing.expectEqualStrings(first.name.slice(), second.name.slice());
     try std.testing.expectEqual(8, second.memory.len);
+}
+
+test "Linux shared memory has backing storage before rendering starts" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const object: Object = try .create(16 * 1024);
+    defer object.name.unlink();
+    defer object.unmap();
+    const fd = std.c.shm_open(object.name.slice(), 0, @as(c_uint, 0));
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    var stat: linux.Statx = undefined;
+    try std.testing.expectEqual(0, linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .BLOCKS = true }, &stat));
+    try std.testing.expect(stat.mask.BLOCKS and stat.blocks * 512 >= object.memory.len);
 }

@@ -98,7 +98,7 @@ pub fn transmit(writer: *std.Io.Writer, id: graphics.ImageId, encoded: graphics.
                 .{ id, encoded.width, encoded.height, more },
             );
         } else {
-            try writer.print("\x1b_Gm={d};", .{more});
+            try writer.writeAll(if (rest.len > 0) "\x1b_Gm=1;" else "\x1b_Gm=0;");
         }
         try writer.writeAll(chunk);
         try writer.writeAll("\x1b\\");

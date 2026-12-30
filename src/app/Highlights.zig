@@ -63,10 +63,7 @@ pub fn draw(highlights: *Highlights, gpa: std.mem.Allocator, output: *std.Io.Wri
     const colors = if (dark) dark_colors else light_colors;
     for (colors, &highlights.images) |color, *image| {
         if (image.* != 0) continue;
-        const canvas = graphics.Canvas.init(gpa, .direct, swatch_width, swatch_height) catch |err| switch (err) {
-            error.SharedMemoryUnavailable => unreachable,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        const canvas = try graphics.Canvas.init(gpa, .direct, swatch_width, swatch_height);
         @memset(std.mem.bytesAsSlice(u32, canvas.pixels), @as(u32, @bitCast(color)));
         const encoded = try canvas.finish(gpa);
         const id = highlights.next_id;
