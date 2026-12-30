@@ -1,6 +1,6 @@
 .{
     .name = .ptz,
-    .version = "0.5.2",
+    .version = "0.5.3",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         // Official source release, including the bundled codecs and fonts.

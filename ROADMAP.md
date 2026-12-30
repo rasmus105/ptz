@@ -46,6 +46,12 @@
 
 - [x] Softer, image-preserving dark mode with terminal theme detection
 
+## v0.5.3
+
+- [x] Keep the correct page and image visible across file changes, reloads and zoom
+- [x] Speed up image opening, scrolling and zooming
+- [x] Preserve keyboard input during terminal queries and handle shared memory exhaustion
+
 ## vX.Y.Z
 
 - [ ] Text selection/copying??
