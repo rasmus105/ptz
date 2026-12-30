@@ -192,12 +192,22 @@ pub fn Cli(comptime Options: type, comptime info: Info) type {
                     const eq = std.mem.indexOfScalar(u8, arg, '=');
                     flag = arg[0 .. eq orelse arg.len];
                     if (eq) |e| attached = arg[e + 1 ..];
-                    if (std.mem.eql(u8, flag, "--help")) return error.HelpRequested;
-                    if (std.mem.eql(u8, flag, "--version")) return error.VersionRequested;
+                    const help = std.mem.eql(u8, flag, "--help");
+                    if (help or std.mem.eql(u8, flag, "--version")) {
+                        if (attached != null) {
+                            diag.* = .{ .subject = flag };
+                            return error.UnexpectedValue;
+                        }
+                        return if (help) error.HelpRequested else error.VersionRequested;
+                    }
                 } else {
                     flag = arg[0..2];
                     if (arg.len > 2) attached = arg[2..];
-                    if (arg[1] == 'h' and attached == null) return error.HelpRequested;
+                    if (arg[1] == 'h') {
+                        if (attached == null) return error.HelpRequested;
+                        diag.* = .{ .subject = arg };
+                        return error.UnknownOption;
+                    }
                 }
 
                 const index = for (specs, 0..) |spec, j| {
@@ -561,8 +571,11 @@ test "help and version skip required-argument validation" {
 test "errors name the offending argument" {
     try expectStop(error.UnknownOption, "--pgae", &.{ "--pgae", "3", "a.pdf" });
     try expectStop(error.UnknownOption, "-wx", &.{ "-wx", "a.pdf" });
+    try expectStop(error.UnknownOption, "-hfoo", &.{"-hfoo"});
     try expectStop(error.MissingValue, "--page", &.{ "a.pdf", "--page" });
     try expectStop(error.UnexpectedValue, "--watch", &.{ "--watch=yes", "a.pdf" });
+    try expectStop(error.UnexpectedValue, "--help", &.{"--help="});
+    try expectStop(error.UnexpectedValue, "--version", &.{"--version=1"});
     try expectStop(error.UnknownOption, "--color", &.{ "--color", "a.pdf" });
     try expectStop(error.InvalidValue, "--page", &.{ "--page", "x", "a.pdf" });
     try expectStop(error.InvalidValue, "--mode", &.{ "--mode", "sepia", "a.pdf" });
