@@ -122,6 +122,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const options = try Cli.parse(init);
+    if (options.rows == 0 or options.cols == 0 or options.cell_width == 0 or options.cell_height == 0)
+        std.process.fatal("terminal dimensions must be positive", .{});
     defer if (terminal_missing_images > 0) {
         std.debug.print("terminal reported {d} missing image commands\n", .{terminal_missing_images});
     };
@@ -169,10 +171,11 @@ pub fn main(init: std.process.Init) !void {
             const bytes, const len = keyBytes(keys, &bytes_buffer) catch |err|
                 std.process.fatal("bad key at {q}: {t}", .{ keys, err });
             keys = keys[len..];
-            if (viewer.input(bytes)) break;
+            const quit = viewer.input(bytes);
             // Each harness key is complete, including a standalone Escape.
             if (viewer.escape_started) |started| viewer.expireInput(started.addDuration(.fromSeconds(1)));
             try settle(io, viewer, emulator, options.timeout_ms);
+            if (quit) break;
         }
     }
     if (viewer.open_error) |err| std.process.fatal("cannot open {q}: {t}", .{ options.file, err });
@@ -300,7 +303,9 @@ fn threaded(io: std.Io, gpa: std.mem.Allocator, emulator: *Emulator, viewer: *ap
             last_event = now;
             std.debug.print("initial rendering including prefetch: {d} ms\n", .{started.durationTo(now).toMilliseconds()});
         }
-        const more_events = if (options.fuzz > 0) event_index < options.fuzz else keys.len > 0;
+        // A quit key ends input. Let outstanding renders finish before
+        // comparing the last frame, just as in the synchronous harness.
+        const more_events = !viewer.quit_requested and (if (options.fuzz > 0) event_index < options.fuzz else keys.len > 0);
         if (ready and !more_events and event_index > 0 and !final_covered and uncovered == 0) {
             final_covered = true;
             std.debug.print("final covered viewport: {d} ms after last event\n", .{last_event.durationTo(now).toMilliseconds()});
@@ -339,7 +344,10 @@ fn threaded(io: std.Io, gpa: std.mem.Allocator, emulator: *Emulator, viewer: *ap
                     const bytes, const len = try keyBytes(rest, &bytes_buffer);
                     try events.writer.writeAll(rest[0..len]);
                     rest = rest[len..];
-                    if (viewer.input(bytes)) return;
+                    if (viewer.input(bytes)) {
+                        viewer.quit_requested = true;
+                        break;
+                    }
                     if (viewer.escape_started) |since| viewer.expireInput(since.addDuration(.fromSeconds(1)));
                     if (options.fuzz == 0) break;
                 }
@@ -528,6 +536,8 @@ fn uncoveredPixels(viewer: *const app.App, screen: Emulator.Screenshot) u64 {
         for (0..geometry.page_sizes.len) |index| {
             const page: u32 = @intCast(index);
             const top = geometry.pageTop(page) - view_top;
+            if (top >= geometry.view_height) break;
+            if (top + geometry.pageHeight(page) <= 0) continue;
             const left = content_left + @divFloor(@as(i64, geometry.content_width) - geometry.pageWidth(page), 2);
             const y_end: u64 = @intCast(std.math.clamp(top + geometry.pageHeight(page), 0, geometry.view_height));
             const x_end: u64 = @intCast(std.math.clamp(left + geometry.pageWidth(page), 0, geometry.view_width));
