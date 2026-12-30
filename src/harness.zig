@@ -465,11 +465,14 @@ fn fuzzCheck(io: std.Io, gpa: std.mem.Allocator, emulator: *Emulator, viewer: *a
     fresh.init(io, gpa, fresh_options, state.size, null);
     defer fresh.deinit();
     try settle(io, fresh, fresh_emulator, 5000);
+    if (fresh.open_error) |err| return err;
     const document = fresh.state.document;
+    const geometry = fresh.state.geometry;
     fresh.state = state.*;
     fresh.state.document = document;
+    fresh.state.geometry = geometry;
     if (fresh.state.search_query) |*query| query.generation = document.generation;
-    // Recomputes the geometry for the fresh document.
+    // Apply the copied zoom to the fresh document geometry.
     fresh.resize(state.size);
     try settle(io, fresh, fresh_emulator, 5000);
     const expected = try fresh_emulator.screenshot(gpa);

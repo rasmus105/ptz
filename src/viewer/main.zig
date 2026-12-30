@@ -180,11 +180,11 @@ pub const State = struct {
 
     /// Starts at `page`, counting from 1, once the document is loaded.
     pub fn init(file_name: []const u8, size: terminal.Size, dark: bool, page: u32) State {
-        var state: State = .{
+        return .{
             .file_name = file_name,
             .size = size,
             .document = .{ .generation = 0, .page_sizes = &.{}, .page_offsets = &.{} },
-            .geometry = undefined,
+            .geometry = .init(&.{}, &.{}, size, 1),
             .anchor = .{ .page = page -| 1, .y = 0 },
             .prefetch = .none,
             .pan_x = 0,
@@ -196,8 +196,6 @@ pub const State = struct {
             .message_buffer = undefined,
             .message_len = 0,
         };
-        state.relayout();
-        return state;
     }
 
     /// Starts a different file at its first page with the current view settings.
@@ -230,11 +228,10 @@ pub const State = struct {
                 if (changed and state.hints.mode != .confirm) state.hints.close();
                 const cancel_search = changed and state.search_request != null;
                 if (cancel_search) state.search_request = null;
-                const old_width = state.geometry.view_width;
                 state.size = size;
                 state.relayout();
                 if (state.prompt == .contents) state.revealContents();
-                if (state.geometry.view_width != old_width and state.document.page_sizes.len > 0)
+                if (changed and state.document.page_sizes.len > 0)
                     state.panToPage(state.centrePage(), .if_hidden);
                 if (cancel_lookup) return .cancel_links;
                 if (cancel_search) return .cancel_search;
@@ -255,7 +252,9 @@ pub const State = struct {
                 state.outline_pending = false;
                 const first_load = state.document.generation == 0;
                 state.document = doc;
-                state.relayout();
+                state.geometry = .init(doc.page_sizes, doc.page_offsets, state.size, state.zoom);
+                state.clampPosition();
+                if (doc.page_sizes.len > 0) state.revealAnchor();
                 if (state.prompt == .contents) {
                     if (first_load) {
                         state.outline_pending = true;
@@ -426,6 +425,7 @@ pub const State = struct {
                 state.pan_x = saved.pan_x;
                 state.zoom = saved.zoom;
                 state.relayout();
+                state.revealAnchor();
             },
             .quit => return .quit,
         }
@@ -454,13 +454,22 @@ pub const State = struct {
         state.panToPage(anchor.page, .always);
     }
 
+    fn revealAnchor(state: *State) void {
+        // The middle of the view may already be on the next page. Keep
+        // the anchored page visible unless only its trailing gap remains.
+        const page = state.anchor.page;
+        const geometry = state.geometry;
+        const in_gap = page + 1 < geometry.page_sizes.len and
+            geometry.offsetOf(state.anchor) >= geometry.pageTop(page) + geometry.pageHeight(page);
+        state.panToPage(if (in_gap) page + 1 else page, .if_hidden);
+    }
+
     /// Keeps `page` in view horizontally: a narrower page than the last may
     /// lie entirely outside the current pan.
     fn panToPage(state: *State, page: u32, when: enum { always, if_hidden }) void {
         const geometry = state.geometry;
         const width = geometry.pageWidth(page);
-        // Content rounds to 0 px wide in a tiny view, where pages are 1 px.
-        const left = (geometry.content_width -| width) / 2;
+        const left = (geometry.content_width - width) / 2;
         if (when == .if_hidden and left < state.pan_x + geometry.view_width and left + width > state.pan_x) return;
         state.pan_x = if (width <= geometry.view_width)
             @min((left + width / 2) -| geometry.view_width / 2, geometry.panMax())
@@ -483,17 +492,25 @@ pub const State = struct {
         const centre = old_centre * (state.geometry.scale / old_scale);
         const pan_max: f32 = @floatFromInt(state.geometry.panMax());
         state.pan_x = @intFromFloat(std.math.clamp(centre - half_width, 0, pan_max));
+        if (state.document.page_sizes.len > 0) state.panToPage(state.centrePage(), .if_hidden);
     }
 
-    /// Recomputes the geometry after the document, size or zoom changed, and
-    /// keeps the position inside the document.
     fn relayout(state: *State) void {
+        state.geometry.resize(state.size, state.zoom);
+        state.clampPosition();
+    }
+
+    fn clampPosition(state: *State) void {
         state.prefetch = .none;
-        state.geometry = .init(state.document.page_sizes, state.document.page_offsets, state.size, state.zoom);
         const pages = state.document.page_sizes.len;
         if (pages == 0) return;
         if (state.anchor.page >= pages) state.anchor = .{ .page = @intCast(pages - 1), .y = 0 };
-        state.anchor = state.geometry.anchorAt(state.geometry.offsetOf(state.anchor));
+        // A shorter page on reload, or a gap magnified by zoom, can put
+        // the old distance from the page top several pages ahead.
+        const page = state.anchor.page;
+        const offset = state.geometry.offsetOf(state.anchor);
+        const end = state.geometry.pageTop(page) + state.geometry.pageHeight(page);
+        state.anchor = state.geometry.anchorAt(if (page + 1 < pages and offset >= state.geometry.pageTop(page + 1)) end - 1 else offset);
         state.pan_x = @min(state.pan_x, state.geometry.panMax());
     }
 
@@ -661,13 +678,15 @@ pub const State = struct {
         if (query.len == 0 and entries.len > 0 and state.document.page_sizes.len > 0) {
             // Opening an unfiltered outline starts at the heading nearest the viewport.
             var nearest: ?struct { page: u32, y: f32 } = null;
-            const page = state.document.page_sizes[state.anchor.page];
-            const page_height: f32 = @floatFromInt(state.geometry.pageHeight(state.anchor.page));
-            const top = state.anchor.y / page.height + @as(f32, @floatFromInt(state.size.cell_height)) / page_height;
+            // Compare rounded pixels, including the row of context left by
+            // followPosition, so a rounded-down jump still selects its heading.
+            const page = state.anchor.page;
+            const page_height: f32 = @floatFromInt(state.geometry.pageHeight(page));
+            const top: f32 = @floatFromInt(state.geometry.offsetOf(state.anchor) - state.geometry.pageTop(page) + state.size.cell_height);
             for (entries, 0..) |entry, ordinal| {
                 const dest = entry.destination orelse continue;
                 const y = std.math.clamp(dest.y orelse 0, 0, 1);
-                if (dest.page > state.anchor.page or (dest.page == state.anchor.page and y > top)) continue;
+                if (dest.page > page or (dest.page == page and @min(page_height - 1, @round(y * page_height)) > top)) continue;
                 if (nearest) |prev| {
                     if (dest.page < prev.page or (dest.page == prev.page and y < prev.y)) continue;
                 }
@@ -1008,6 +1027,20 @@ test "page navigation at minimum zoom fits a one-pixel-wide view" {
     try std.testing.expectEqual(0, frame.slices()[0].x);
 }
 
+test "reopening the contents selects the heading just followed" {
+    var viewer: TestViewer = undefined;
+    viewer.init();
+    const entries = [_]document.Outline.Entry{
+        .{ .title = "First", .parent = null, .depth = 0, .destination = .{ .page = 0, .x = null, .y = 0 } },
+        .{ .title = "Second", .parent = null, .depth = 0, .destination = .{ .page = 0, .x = null, .y = 0.1 } },
+    };
+    _ = viewer.feed("t");
+    _ = viewer.state.update(.{ .outline = .{ .generation = 1, .data = .{ .entries = &entries } } });
+    _ = viewer.state.update(.{ .key = .down });
+    _ = viewer.feed("\rt");
+    try std.testing.expectEqual(1, viewer.state.contents_ordinal);
+}
+
 test "command line" {
     var viewer: TestViewer = undefined;
     viewer.init();
@@ -1044,6 +1077,64 @@ test "a reload keeps the position, clamped to the new page count" {
     _ = viewer.feed("G");
     _ = viewer.state.update(.{ .document = .{ .generation = 2, .page_sizes = test_pages[0..1], .page_offsets = test_offsets[0..1] } });
     try std.testing.expectEqual(0, viewer.state.anchor.page);
+}
+
+test "reloading a shortened page keeps the reader on that page" {
+    var viewer: TestViewer = undefined;
+    viewer.init();
+    _ = viewer.feed("2G20j");
+    const pages = [_]document.Size{ test_pages[0], .{ .width = 595, .height = 500 }, test_pages[2] };
+    _ = viewer.state.update(.{ .document = .{ .generation = 2, .page_sizes = &pages, .page_offsets = &.{ 0, 842, 1342 } } });
+    try std.testing.expectEqual(1, viewer.state.anchor.page);
+    try std.testing.expect(viewer.state.anchor.y <= 500);
+}
+
+test "reloading and restoring a jump keep a narrow page visible" {
+    var viewer: TestViewer = undefined;
+    viewer.init();
+    _ = viewer.feed(":zoom 800\r2G100");
+    _ = viewer.state.update(.{ .key = .left });
+    const pages = [_]document.Size{ test_pages[0], .{ .width = 30, .height = 842 }, test_pages[2] };
+    _ = viewer.state.update(.{ .document = .{ .generation = 2, .page_sizes = &pages, .page_offsets = &test_offsets } });
+    var frame: Frame = undefined;
+    viewer.state.layout(&frame);
+    try std.testing.expect(frame.slices().len > 0);
+    try std.testing.expectEqual(1, frame.slices()[0].tile.page);
+
+    viewer.state.followPosition(.{ .page = 2, .x = null, .y = null });
+    var size = test_size;
+    size.cols /= 2;
+    _ = viewer.state.update(.{ .resize = size });
+    _ = viewer.state.update(.{ .key = .{ .ctrl = 'o' } });
+    viewer.state.layout(&frame);
+    try std.testing.expect(frame.slices().len > 0);
+    try std.testing.expectEqual(1, frame.slices()[0].tile.page);
+}
+
+test "reloading keeps the first visible page in view even with the top in a gap" {
+    const pages = [_]document.Size{ .{ .width = 1000, .height = 60 }, .{ .width = 1000, .height = 1000 } };
+    var viewer = TestViewer{ .state = .init("doc.pdf", test_size, false, 1) };
+    var doc: Document = .{ .generation = 1, .page_sizes = &pages, .page_offsets = &.{ 0, 60 } };
+    _ = viewer.state.update(.{ .document = doc });
+    _ = viewer.feed(":zoom 400\r100");
+    _ = viewer.state.update(.{ .key = .right });
+
+    // The short first page becomes narrow. The middle of the view is
+    // already on the wide second page.
+    doc.generation += 1;
+    doc.page_sizes = &.{ .{ .width = 50, .height = 60 }, pages[1] };
+    _ = viewer.state.update(.{ .document = doc });
+    var frame: Frame = undefined;
+    viewer.state.layout(&frame);
+    try std.testing.expectEqual(0, frame.slices()[0].tile.page);
+
+    // Now the top is in the gap after the narrow first page.
+    _ = viewer.feed("5j100");
+    _ = viewer.state.update(.{ .key = .right });
+    const pan = viewer.state.pan_x;
+    doc.generation += 1;
+    _ = viewer.state.update(.{ .document = doc });
+    try std.testing.expectEqual(pan, viewer.state.pan_x);
 }
 
 test "jumping to a narrower page brings it into view" {
@@ -1101,6 +1192,29 @@ test "resizing brings a hidden page into view and preserves a visible pan" {
     size.cols += 1;
     _ = viewer.state.update(.{ .resize = size });
     try std.testing.expectEqual(pan, viewer.state.pan_x);
+}
+
+test "a height-only resize and zoom keep a partially visible narrow page in view" {
+    const pages = [_]document.Size{ .{ .width = 50, .height = 40 }, .{ .width = 1000, .height = 1000 } };
+    var viewer = TestViewer{ .state = .init("doc.pdf", test_size, false, 1) };
+    _ = viewer.state.update(.{ .document = .{ .generation = 1, .page_sizes = &pages, .page_offsets = &.{ 0, 40 } } });
+    _ = viewer.feed(":zoom 400\r100");
+    _ = viewer.state.update(.{ .key = .right });
+    // The wider second page is panned to its right edge. Reducing the
+    // window to 100 px high leaves only page one in the viewport.
+    var size = test_size;
+    size.rows = 6;
+    _ = viewer.state.update(.{ .resize = size });
+    var frame: Frame = undefined;
+    viewer.state.layout(&frame);
+    try std.testing.expect(frame.slices().len > 0);
+
+    // Keep 20 px of the narrow page at the left edge, then zoom in.
+    _ = viewer.feed("23");
+    _ = viewer.state.update(.{ .key = .right });
+    _ = viewer.feed("+");
+    viewer.state.layout(&frame);
+    try std.testing.expect(frame.slices().len > 0);
 }
 
 test "a view too small to show pages doesn't crash" {

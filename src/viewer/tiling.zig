@@ -41,7 +41,8 @@ pub const gap = 12;
 /// The distance may reach into the gap below the page.
 pub const Anchor = struct {
     page: u32,
-    y: f32,
+    // Round-trip every pixel even near the bottom of a page_height_max page.
+    y: f64,
 };
 
 pub const Prefetch = enum { none, above, below };
@@ -126,6 +127,9 @@ pub const Geometry = struct {
     /// Each page's distance from the first page's top, in points, without
     /// gaps; see `viewer.Document`.
     page_offsets: []const f64,
+    /// Only a new document requires another scan of the page sizes.
+    widest: f32,
+    tallest: f32,
     /// The view excludes the status line.
     view_width: u32,
     view_height: u32,
@@ -136,35 +140,37 @@ pub const Geometry = struct {
     content_height: i64,
 
     pub fn init(page_sizes: []const document.Size, page_offsets: []const f64, size: terminal.Size, zoom: f32) Geometry {
-        std.debug.assert(zoom > 0);
         std.debug.assert(page_offsets.len == page_sizes.len);
-        std.debug.assert(size.cols > 0 and size.cell_width > 0 and size.cell_height > 0);
-        const view_width = @as(u32, size.cols) * size.cell_width;
-        var widest: f32 = 0;
-        var tallest: f32 = 0;
+        var geometry: Geometry = undefined;
+        geometry.page_sizes = page_sizes;
+        geometry.page_offsets = page_offsets;
+        geometry.widest = 0;
+        geometry.tallest = 0;
         for (page_sizes) |page| {
-            widest = @max(widest, page.width);
-            tallest = @max(tallest, page.height);
+            geometry.widest = @max(geometry.widest, page.width);
+            geometry.tallest = @max(geometry.tallest, page.height);
         }
-        var geometry: Geometry = .{
-            .page_sizes = page_sizes,
-            .page_offsets = page_offsets,
-            .view_width = view_width,
-            .view_height = @as(u32, size.rows -| 1) * size.cell_height,
-            .scale = if (widest == 0) 1 else @min(
-                @as(f32, @floatFromInt(view_width)) / widest * zoom,
-                page_width_max / widest,
-                page_height_max / tallest,
-            ),
-            .content_width = 0,
-            .content_height = 0,
-        };
-        if (page_sizes.len > 0) {
-            geometry.content_width = @max(1, @as(u32, @intFromFloat(@round(widest * geometry.scale))));
-            const last: u32 = @intCast(page_sizes.len - 1);
-            geometry.content_height = geometry.pageTop(last) + geometry.pageHeight(last);
-        }
+        geometry.resize(size, zoom);
         return geometry;
+    }
+
+    pub fn resize(geometry: *Geometry, size: terminal.Size, zoom: f32) void {
+        std.debug.assert(zoom > 0);
+        std.debug.assert(size.cols > 0 and size.cell_width > 0 and size.cell_height > 0);
+        geometry.view_width = @as(u32, size.cols) * size.cell_width;
+        geometry.view_height = @as(u32, size.rows -| 1) * size.cell_height;
+        geometry.scale = 1;
+        geometry.content_width = 0;
+        geometry.content_height = 0;
+        if (geometry.page_sizes.len == 0) return;
+        geometry.scale = @min(
+            @as(f32, @floatFromInt(geometry.view_width)) / geometry.widest * zoom,
+            page_width_max / geometry.widest,
+            page_height_max / geometry.tallest,
+        );
+        geometry.content_width = @max(1, @as(u32, @intFromFloat(@round(geometry.widest * geometry.scale))));
+        const last: u32 = @intCast(geometry.page_sizes.len - 1);
+        geometry.content_height = geometry.pageTop(last) + geometry.pageHeight(last);
     }
 
     pub fn pageWidth(geometry: Geometry, page: u32) u32 {
@@ -206,7 +212,7 @@ pub const Geometry = struct {
         const offset_max = @max(0, geometry.content_height - geometry.view_height);
         const clamped = std.math.clamp(offset, 0, offset_max);
         const page = geometry.pageAt(clamped);
-        return .{ .page = page, .y = @as(f32, @floatFromInt(clamped - geometry.pageTop(page))) / geometry.scale };
+        return .{ .page = page, .y = @as(f64, @floatFromInt(clamped - geometry.pageTop(page))) / geometry.scale };
     }
 
     /// The page whose area, including the gap below it, contains `offset`;
@@ -270,6 +276,11 @@ fn addTiles(geometry: Geometry, version: Version, pan_x: u32, view_top: i64, sta
 
         var row: u32 = @intCast(@divFloor(y_start, tile_height));
         while (row * tile_height < y_end) : (row += 1) {
+            // Only a tile row straddling a viewport edge can occur in both
+            // passes, and both passes visit exactly the same columns.
+            const row_top = page_top + row * tile_height;
+            const row_bottom = @min(page_top + page_height, row_top + tile_height);
+            if (!visible and row_top < view_top + geometry.view_height and row_bottom > view_top) continue;
             var column: u32 = @intCast(@divFloor(x_start, tile_width));
             while (column * tile_width < x_end) : (column += 1) {
                 const tile: Tile = .{
@@ -290,7 +301,6 @@ fn addTiles(geometry: Geometry, version: Version, pan_x: u32, view_top: i64, sta
 
 /// Returns false once the list is full.
 fn addWanted(tiles: *Tiles, tile: Tile) bool {
-    for (tiles.wanted()) |other| if (std.meta.eql(other, tile)) return true;
     const tile_bytes = @as(u64, tile.width()) * tile.height() * 4;
     if (tiles.wanted_len == tiles_max or tiles.wanted_bytes + tile_bytes > wanted_bytes_max) return false;
     tiles.wanted_buffer[tiles.wanted_len] = tile;
@@ -377,6 +387,20 @@ test "pages fill the width and are cut into tiles at the view's edges" {
     try std.testing.expectEqual(1400 - tile_height, wanted[0].height());
 }
 
+test "prefetch skips visible tile rows but retains a short preceding page" {
+    const pages = [_]document.Size{ .{ .width = 400, .height = 100 }, .{ .width = 400, .height = 700 } };
+    const offsets = testOffsets(&pages);
+    const geometry: Geometry = .init(&pages, &offsets, test_size, 1);
+    var tiles: Tiles = undefined;
+    // The top edge cuts through the second page's first tile. Only the
+    // short page before it should be added for an upward scroll.
+    layout(geometry, geometry.anchorAt(300), 0, test_version, .above, &tiles);
+    try std.testing.expectEqual(1, tiles.slices().len);
+    try std.testing.expectEqual(2, tiles.wanted().len);
+    try std.testing.expectEqual(1, tiles.wanted()[0].page);
+    try std.testing.expectEqual(0, tiles.wanted()[1].page);
+}
+
 test "narrow content is centred, and only visible columns of wide content are used" {
     const pages = [_]document.Size{.{ .width = 400, .height = 100 }};
     const offsets = testOffsets(&pages);
@@ -444,6 +468,10 @@ test "extremely tall pages keep render coordinates bounded at maximum zoom" {
     layout(geometry, geometry.anchorAt(geometry.content_height), 0, test_version, .above, &tiles);
     try std.testing.expect(tiles.slices_len > 0);
     try std.testing.expect(geometry.pageHeight(0) <= page_height_max);
+    for (0..1000) |i| {
+        const offset = geometry.content_height - geometry.view_height - @as(i64, @intCast(i));
+        try std.testing.expectEqual(offset, geometry.offsetOf(geometry.anchorAt(offset)));
+    }
     for (tiles.wanted()) |tile| {
         try std.testing.expect(tile.top() + tile.height() <= page_height_max);
         try std.testing.expect(tile.width() > 0 and tile.height() > 0);
