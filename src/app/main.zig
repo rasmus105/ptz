@@ -60,9 +60,9 @@ pub const Options = struct {
 /// When the viewport and its loaded tiles are unchanged, prompt typing and
 /// speculative tile results need only redraw the status line. Search may
 /// have hundreds of graphics placements, so avoid retransmitting them.
-const SearchFrame = struct {
+const Scene = struct {
     generation: u32,
-    query: u64,
+    query: ?u64,
     anchor: viewer.Anchor,
     pan_x: u32,
     zoom: f32,
@@ -88,7 +88,7 @@ pub const App = struct {
     highlight_pages: [search.pages_max]u32 = undefined,
     highlight_pages_len: usize = 0,
     highlights: Highlights = .{},
-    search_frame: ?SearchFrame = null,
+    painted_scene: ?Scene = null,
     painted_images: [viewer.tiles_max]graphics.ImageId = undefined,
     painted_images_len: usize = 0,
     url_to_open: ?[]u8 = null,
@@ -212,11 +212,11 @@ pub const App = struct {
                 switch (app.highlights.reject(reply)) {
                     .ignored => {},
                     .retry => {
-                        app.search_frame = null;
+                        app.painted_scene = null;
                         app.dirty = true;
                     },
                     .failed => {
-                        app.search_frame = null;
+                        app.painted_scene = null;
                         _ = app.state.update(.{ .message = "Terminal cannot display search highlights" });
                         app.dirty = true;
                     },
@@ -275,7 +275,8 @@ pub const App = struct {
                 consumed += 1;
                 if (app.handleKey(key)) {
                     app.quit_requested = true;
-                    break;
+                    app.deferred_keys.clearRetainingCapacity();
+                    return;
                 }
                 if (app.file_move_pending) break;
             }
@@ -318,16 +319,16 @@ pub const App = struct {
         var images: [viewer.tiles_max]graphics.ImageId = undefined;
         const shown = images[0..visible.len];
         for (shown, visible) |*id, tile| id.* = app.cache.shown(tile) orelse 0;
-        const scene: ?SearchFrame = if (show_search and !app.drew_overlay) .{
+        const scene: ?Scene = if (!showing_contents and !app.drew_overlay) .{
             .generation = app.state.document.generation,
-            .query = app.state.search_query.?.id,
+            .query = if (show_search) app.state.search_query.?.id else null,
             .anchor = app.state.anchor,
             .pan_x = app.state.pan_x,
             .zoom = app.state.zoom,
             .dark = app.state.dark,
         } else null;
         const reuse_scene = !force_repaint and (showing_contents or
-            (scene != null and std.meta.eql(scene, app.search_frame) and
+            (scene != null and std.meta.eql(scene, app.painted_scene) and
                 std.mem.eql(graphics.ImageId, shown, app.painted_images[0..app.painted_images_len])));
         if (!reuse_scene) {
             try graphics.clearPlacements(output);
@@ -354,7 +355,7 @@ pub const App = struct {
                 app.painted_images_len = shown.len;
             }
         }
-        app.search_frame = scene;
+        app.painted_scene = scene;
         if (app.drew_overlay) try drawOverlay(output, frame, size);
         if (frame.contents) |contents| try drawContents(output, contents, size);
         try drawStatus(output, frame.status(), size);
@@ -403,7 +404,7 @@ pub const App = struct {
             },
             .find_outline => app.renderer.findOutline(app.state.document.generation),
             .find_links => {
-                app.search_frame = null;
+                app.painted_scene = null;
                 app.renderer.cancelText();
                 if (app.link_arena) |arena| arena.deinit();
                 app.link_arena = null;
@@ -412,7 +413,7 @@ pub const App = struct {
             .cancel_links => app.renderer.cancelLinks(),
             .find_text => app.renderer.findText(app.state.search_request.?),
             .cancel_search => {
-                app.search_frame = null;
+                app.painted_scene = null;
                 app.renderer.cancelText();
             },
             .open_url => |url| {
@@ -514,6 +515,7 @@ pub const App = struct {
                     .page_offsets = opened.page_offsets,
                 };
                 const name = std.fs.path.basename(opened.path);
+                app.cache.beginDocument(opened.generation, opened.moved);
                 if (opened.moved) {
                     app.file_move_pending = false;
                     app.state.switchFile(name, doc);
@@ -593,7 +595,7 @@ pub const App = struct {
                             if ((had_hits or page.parts.len > 0) and app.state.search_visible and
                                 std.mem.findScalar(u32, pinned, page.number) != null)
                             {
-                                app.search_frame = null;
+                                app.painted_scene = null;
                                 app.dirty = true;
                             }
                         } else {
@@ -607,7 +609,7 @@ pub const App = struct {
                     if (app.state.search_request) |request| {
                         if (request.id == navigation.id) {
                             _ = app.apply(app.state.update(.{ .search_result = navigation }));
-                            app.search_frame = null;
+                            app.painted_scene = null;
                             app.dirty = true;
                         }
                     }
@@ -1043,6 +1045,50 @@ test "directory browsing skips unusable entries and keeps file and page motions 
     try app.settle(&emulator.output);
     try std.testing.expectEqualStrings("scan2", app.frame.status().left);
     try std.testing.expectEqual(0, app.state.anchor.page);
+
+    // Let render results arrive after a deferred quit, as in the harness.
+    try std.testing.expect(!app.input("Lqi"));
+    try app.settle(&emulator.output);
+    try std.testing.expect(app.quit_requested);
+    try app.collect();
+    try std.testing.expect(!app.state.dark);
+}
+
+test "switching files never shows old pixels under a new filename" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "1.pnm", .data = "P6\n1 1\n255\n\xff\x00\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "2.pnm", .data = "P6\n1 1\n255\n\x00\x00\xff" });
+
+    const size: terminal.Size = .{ .cols = 40, .rows = 21, .cell_width = 10, .cell_height = 20 };
+    const emulator = try Emulator.create(io, gpa, size);
+    defer emulator.destroy();
+    const app = try gpa.create(App);
+    defer gpa.destroy(app);
+    app.init(io, gpa, .{ .path = path, .page = 1, .dark = false, .watch = false, .medium = .direct }, size, null);
+    defer app.deinit();
+    try app.settle(&emulator.output);
+    const red = try emulator.screenshot(gpa);
+    defer gpa.free(red.pixels);
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, red.pixel(200, 200));
+
+    try std.testing.expect(!app.input("L"));
+    try std.testing.expect(app.renderer.step());
+    try app.collect();
+    try app.draw(&emulator.output);
+    try std.testing.expectEqualStrings("2.pnm", app.frame.status().left);
+    const loading = try emulator.screenshot(gpa);
+    defer gpa.free(loading.pixels);
+    try std.testing.expectEqual(0, loading.pixel(200, 200)[3]);
+
+    try app.settle(&emulator.output);
+    const blue = try emulator.screenshot(gpa);
+    defer gpa.free(blue.pixels);
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, blue.pixel(200, 200));
 }
 
 test "a change reloads once it has held for a check, and only once" {
@@ -1399,6 +1445,15 @@ test "shows the document, and keys move through it" {
     defer gpa.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "red-square.pdf") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "1/1  100%") != null);
+
+    // Typing in the prompt changes only the status line.
+    var commands: std.Io.Writer.Allocating = .init(gpa);
+    defer commands.deinit();
+    try std.testing.expect(!app.input(":zoom"));
+    try app.draw(&commands.writer);
+    try std.testing.expect(std.mem.find(u8, commands.written(), ":zoom") != null);
+    try std.testing.expect(std.mem.find(u8, commands.written(), "\x1b_G") == null);
+    try std.testing.expect(!app.input("\x1b[27u"));
 
     // An arrow key split across two inputs is still one key. Dark mode
     // recolors the page using the chosen palette.

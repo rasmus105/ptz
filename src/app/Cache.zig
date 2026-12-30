@@ -74,6 +74,9 @@ visible_len: usize,
 /// Recovery is bounded for an unchanged view: a quota smaller than the view
 /// cannot be fixed by endlessly retransmitting the images it just evicted.
 recoveries: usize,
+generation: u32 = 0,
+/// Only a reload of the same file may borrow the previous load's pixels.
+previous_generation: ?u32 = null,
 
 // ====================================================================================================
 // Public API
@@ -120,6 +123,12 @@ pub fn put(cache: *Cache, gpa: std.mem.Allocator, tile: Tile, encoded: graphics.
 pub fn putFailed(cache: *Cache, gpa: std.mem.Allocator, tile: Tile) std.mem.Allocator.Error!void {
     const slot = try cache.entries.getOrPut(gpa, tile);
     if (!slot.found_existing) slot.value_ptr.* = .{ .id = 0, .state = .failed, .last_used = cache.clock };
+}
+
+pub fn beginDocument(cache: *Cache, generation: u32, moved: bool) void {
+    std.debug.assert(generation > cache.generation);
+    cache.previous_generation = if (moved or cache.generation == 0) null else cache.generation;
+    cache.generation = generation;
 }
 
 /// Protects visible uploads before making room for new ones. Prefetch tiles
@@ -177,7 +186,7 @@ pub fn reject(cache: *Cache, reply: graphics.Reply) enum { ignored, retry, faile
         cache.uploaded_bytes -= bytes(tile);
         var visible = false;
         for (cache.visible[0..cache.visible_len]) |shown_tile| {
-            if (tile.sameArea(shown_tile)) {
+            if (tile.sameArea(shown_tile) and cache.shown(shown_tile) == reply.image) {
                 visible = true;
                 break;
             }
@@ -259,21 +268,23 @@ pub fn upload(cache: *Cache, gpa: std.mem.Allocator, writer: *std.Io.Writer, til
 /// uploaded, one of the same area from another version (an older load of
 /// the document, or the other colours).
 pub fn shown(cache: *Cache, tile: Tile) ?graphics.ImageId {
-    if (cache.entries.getPtr(tile)) |entry| {
-        if (entry.state == .uploaded) {
-            entry.last_used = cache.clock;
-            return entry.id;
+    var candidate = tile;
+    for ([_]?u32{ tile.generation, cache.previous_generation }) |generation| {
+        candidate.generation = generation orelse break;
+        for ([_]bool{ tile.dark, !tile.dark }) |dark| {
+            candidate.dark = dark;
+            const entry = cache.entries.getPtr(candidate) orelse continue;
+            // A fallback is temporary. Don't leave stale content on screen
+            // indefinitely if the replacement failed to render or upload.
+            if (entry.state == .failed and candidate.generation == tile.generation and dark == tile.dark)
+                return null;
+            if (entry.state == .uploaded) {
+                entry.last_used = cache.clock;
+                return entry.id;
+            }
         }
     }
-    var best: ?*Entry = null;
-    var it = cache.entries.iterator();
-    while (it.next()) |candidate| {
-        if (candidate.value_ptr.state != .uploaded or !tile.sameArea(candidate.key_ptr.*)) continue;
-        if (best == null or candidate.value_ptr.last_used > best.?.last_used) best = candidate.value_ptr;
-    }
-    const entry = best orelse return null;
-    entry.last_used = cache.clock;
-    return entry.id;
+    return null;
 }
 
 /// Ends the frame: forgets failures not seen this frame, so they are tried
@@ -284,7 +295,23 @@ pub fn evict(cache: *Cache, gpa: std.mem.Allocator, writer: *std.Io.Writer) std.
     var index: usize = 0;
     while (index < cache.entries.count()) {
         const entry = cache.entries.values()[index];
-        if (entry.state == .failed and entry.last_used < cache.clock) {
+        const tile = cache.entries.keys()[index];
+        if (tile.generation < cache.generation and
+            !(tile.generation == cache.previous_generation and entry.state == .uploaded))
+        {
+            switch (entry.state) {
+                .pending => |encoded| {
+                    encoded.deinit(gpa);
+                    cache.pending_bytes -= bytes(tile);
+                },
+                .uploaded => {
+                    try graphics.free(writer, entry.id);
+                    cache.uploaded_bytes -= bytes(tile);
+                },
+                .failed => {},
+            }
+            cache.entries.swapRemoveAt(index);
+        } else if (entry.state == .failed and entry.last_used < cache.clock) {
             cache.entries.swapRemoveAt(index);
         } else index += 1;
     }
@@ -369,19 +396,61 @@ test "tiles are uploaded once and stand in for other versions of their area" {
     var output: std.Io.Writer.Allocating = .init(gpa);
     defer output.deinit();
 
+    cache.beginDocument(1, false);
     var missing: [2]Tile = undefined;
     try std.testing.expectEqual(2, cache.findMissing(&.{ testTile(0, 1), testTile(1, 1) }, &missing).len);
     try cache.put(gpa, testTile(0, 1), try testEncoded(gpa));
     try std.testing.expectEqual(null, cache.shown(testTile(0, 1)));
     try std.testing.expect(!try cache.upload(gpa, &output.writer, &.{testTile(0, 1)}, 1 << 20));
     const id = cache.shown(testTile(0, 1)).?;
-    try std.testing.expectEqual(id, cache.shown(testTile(0, 2)).?);
     try std.testing.expectEqual(null, cache.shown(testTile(1, 1)));
 
     // Uploading again sends nothing.
     const sent = output.written().len;
     _ = try cache.upload(gpa, &output.writer, &.{testTile(0, 1)}, 1 << 20);
     try std.testing.expectEqual(sent, output.written().len);
+
+    // A replacement may borrow these pixels only while it is still pending.
+    try cache.put(gpa, testTile(1, 1), try testEncoded(gpa));
+    cache.beginDocument(2, false);
+    try cache.evict(gpa, &output.writer);
+    try std.testing.expectEqual(0, cache.pending_bytes);
+    try std.testing.expectEqual(id, cache.shown(testTile(0, 2)));
+    try cache.putFailed(gpa, testTile(0, 2));
+    try std.testing.expectEqual(null, cache.shown(testTile(0, 2)));
+}
+
+test "a delayed rejection matters only while the older image is still on screen" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |replaced| {
+        var cache: Cache = .init(1 << 20, 1 << 20);
+        defer cache.deinit(gpa);
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        defer output.deinit();
+        const old = testTile(0, 1);
+        const current = testTile(0, 2);
+        cache.beginDocument(1, false);
+        cache.beginFrame(&.{old});
+        try cache.put(gpa, old, try testEncoded(gpa));
+        _ = try cache.upload(gpa, &output.writer, &.{old}, 1 << 20);
+        const id = cache.shown(old).?;
+        try cache.evict(gpa, &output.writer);
+
+        cache.beginDocument(2, false);
+        cache.beginFrame(&.{current});
+        if (replaced) {
+            try cache.put(gpa, current, try testEncoded(gpa));
+            _ = try cache.upload(gpa, &output.writer, &.{current}, 1 << 20);
+        }
+        const response = cache.reject(.{ .image = id, .placement = null, .status = .rejected });
+        if (replaced) {
+            try std.testing.expect(response == .ignored);
+            try std.testing.expect(cache.shown(current) != null);
+        } else {
+            try std.testing.expect(response == .failed);
+            try std.testing.expect(cache.shown(current) == null);
+        }
+    }
 }
 
 test "each kind of tile is kept within its budget, least recently used first" {
