@@ -718,9 +718,17 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, options: Options, size: terminal.
     var read_buffer: [input_len_max]u8 = undefined;
     var opener_ids: [16]posix.pid_t = undefined;
     var openers: std.ArrayList(posix.pid_t) = .initBuffer(&opener_ids);
-    var chunks = std.mem.window(u8, initial_input, input_len_max, input_len_max);
-    while (chunks.next()) |bytes| if (app.input(bytes)) return;
+    // Leave room for both the size reply and input that arrived during
+    // the query, even when it spans several normal reads.
+    var query_buffer: [1024]u8 = undefined;
+    var events = initial_input;
     while (true) {
+        if (events.len != 0) {
+            var chunks = std.mem.window(u8, events, input_len_max, input_len_max);
+            while (chunks.next()) |bytes| if (app.input(bytes)) return;
+            events = &.{};
+        }
+        app.expireInput(.now(io, .awake));
         if (app.dirty) try app.draw(output);
         if (app.open_error) |err| return err;
 
@@ -749,12 +757,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, options: Options, size: terminal.
         const signals = terminal.takeSignals();
         if (signals.quit) return;
         if (signals.resized) {
-            var stdin: terminal.Input = .init(&read_buffer, 100);
+            var stdin: terminal.Input = .init(&query_buffer, 100);
             const resized = terminal.size(&stdin.interface, output) catch app.state.size;
             app.resize(resized);
-            if (app.input(stdin.takeEvents())) return;
+            events = stdin.takeEvents();
         }
-        app.expireInput(.now(io, .awake));
         try app.collect();
         if (app.quit_requested) return;
         // Desktop openers may stay alive until the browser closes.
